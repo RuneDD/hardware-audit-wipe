@@ -12,6 +12,21 @@ SPEC.loader.exec_module(hardware_audit)
 
 
 class FormatBytesTest(unittest.TestCase):
+    def test_report_title_for_audit_only(self):
+        title = hardware_audit.report_title(
+            "Hardware inspection only (no wipe performed)"
+        )
+        self.assertEqual(title, "Hardware Audit Report")
+
+    def test_report_title_for_successful_wipe(self):
+        title = hardware_audit.report_title(
+            "Successfully erased on 2026-12-20 via NVMe Format"
+        )
+        self.assertEqual(
+            title,
+            "Hardware Audit &amp; Data Erasure Certificate",
+        )
+
     def test_formats_bytes(self):
         self.assertEqual(hardware_audit.format_bytes(1024), "1.0 KiB")
         self.assertEqual(hardware_audit.format_bytes(1024 ** 3), "1.0 GiB")
@@ -126,6 +141,8 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Overall status", report)
         self.assertIn("Theoretical / Practical Capacity", report)
         self.assertIn("Type: Not reported", report)
+        self.assertIn("<title>Hardware Audit Report</title>", report)
+        self.assertIn("<h1>Hardware Audit Report</h1>", report)
         self.assertIn("Total SSD / HDD Capacity", report)
 
 

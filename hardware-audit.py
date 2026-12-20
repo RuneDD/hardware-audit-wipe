@@ -575,6 +575,15 @@ def escape(value):
     return html.escape(str(value), quote=True)
 
 
+def report_title(wipe_log):
+    """Use certificate wording only after a successful data-erasure operation."""
+    return (
+        "Hardware Audit &amp; Data Erasure Certificate"
+        if "successfully erased" in wipe_log.lower()
+        else "Hardware Audit Report"
+    )
+
+
 def build_sale_summary(system_info, battery_info, disks, wipe_log):
     """Build a concise, print-friendly resale condition overview."""
     battery_status = "Not reported"
@@ -640,6 +649,7 @@ def generate_html_report(
     output_file=DEFAULT_OUTPUT,
 ):
     sale_summary = build_sale_summary(system_info, battery_info, disks, wipe_log)
+    report_title_text = report_title(wipe_log)
     storage_totals = build_storage_totals(disks)
     storage_total_rows = "".join(
         (
@@ -713,7 +723,7 @@ def generate_html_report(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hardware Audit &amp; Data Erasure Report</title>
+  <title>{report_title_text}</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1a1a1a; max-width: 800px; margin: 40px auto; padding: 20px; border: 1px solid #e0e0e0; }}
     h1 {{ border-bottom: 2px solid #000; padding-bottom: 10px; font-size: 22px; }}
@@ -731,7 +741,7 @@ def generate_html_report(
   </style>
 </head>
 <body>
-  <h1>Hardware Audit &amp; Data Erasure Certificate</h1>
+  <h1>{report_title_text}</h1>
   <p><strong>Date:</strong> {escape(system_info['date'])} &nbsp;|&nbsp; <strong>Performed by:</strong> IntOps BV</p>
   <h2>Sale Readiness Overview</h2>
   <div class="summary">
