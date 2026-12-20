@@ -80,12 +80,16 @@ def get_system_info():
             "$computer = Get-CimInstance Win32_ComputerSystem;"
             "$processor = Get-CimInstance Win32_Processor | Select-Object -First 1;"
             "$bios = Get-CimInstance Win32_BIOS;"
+            "$memory = Get-CimInstance Win32_PhysicalMemory | Select-Object -First 1;"
             "[pscustomobject]@{"
             "Manufacturer=$computer.Manufacturer;"
             "Model=$computer.Model;"
             "Serial=$bios.SerialNumber;"
             "CPU=$processor.Name;"
-            "RAMBytes=$computer.TotalPhysicalMemory"
+            "RAMBytes=$computer.TotalPhysicalMemory;"
+            "RAMType=$memory.SMBIOSMemoryType;"
+            "RAMSpeed=$memory.Speed;"
+            "RAMSlots=($memory.Count)"
             "} | ConvertTo-Json -Compress"
         )
         raw = run_powershell(script)
@@ -104,6 +108,11 @@ def get_system_info():
             "ram_gb": format_bytes(item.get("RAMBytes"))
             if item.get("RAMBytes") is not None
             else "",
+            "ram_type": windows_memory_type(item.get("RAMType")),
+            "ram_speed": f"{item.get('RAMSpeed')} MHz"
+            if item.get("RAMSpeed")
+            else "Not reported",
+            "ram_slots": "System memory module",
         }
 
     if platform.system() == "Darwin":
@@ -125,6 +134,25 @@ def get_system_info():
             or item.get("cpu_type")
             or ""
         )
+        ram_details_raw = run_command(
+            ["system_profiler", "SPMemoryDataType", "-json"],
+            timeout=60,
+        )
+        ram_type = "Unified memory" if "Apple" in chip else "Not reported"
+        ram_speed = "Integrated"
+        try:
+            ram_details = json.loads(ram_details_raw)
+            ram_items = ram_details.get("SPMemoryDataType", [])
+            if ram_items:
+                text = json.dumps(ram_items)
+                if '"type"' in text.lower():
+                    ram_type = "DDR4/DDR5 or unified memory"
+                for key, value in ram_items[0].items():
+                    key_lower = str(key).lower()
+                    if "speed" in key_lower:
+                        ram_speed = str(value)
+        except json.JSONDecodeError:
+            pass
         return {
             "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
             "os": f"macOS {platform.mac_ver()[0]}",
@@ -133,7 +161,23 @@ def get_system_info():
             "serial": item.get("serial_number") or "",
             "cpu": chip,
             "ram_gb": memory,
+            "ram_type": ram_type,
+            "ram_speed": ram_speed,
+            "ram_slots": "Unified/soldered or system memory module",
         }
+
+    ram_type = run_command(
+        ["dmidecode", "-t", "memory"],
+        timeout=30,
+    )
+    ram_type_match = "Not reported"
+    ram_speed_match = "Not reported"
+    for line in ram_type.splitlines():
+        line = line.strip()
+        if line.startswith("Type:") and line != "Type: Unknown":
+            ram_type_match = line.split(":", 1)[1].strip()
+        if line.startswith("Speed:") and "Unknown" not in line:
+            ram_speed_match = line.split(":", 1)[1].strip()
 
     return {
         "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -143,6 +187,9 @@ def get_system_info():
         "serial": run_command(["dmidecode", "-s", "system-serial-number"]),
         "cpu": run_command(["lscpu"]),
         "ram_gb": run_command(["free", "-g"]),
+        "ram_type": ram_type_match,
+        "ram_speed": ram_speed_match,
+        "ram_slots": "System memory module",
     }
 
 
@@ -156,6 +203,8 @@ def get_battery_info():
             "Present=$true;"
             "Estimate=$battery.EstimatedChargeRemaining;"
             "Status=$battery.Status;"
+            "Chemistry=$battery.Chemistry;"
+            "DesignVoltage=$battery.DesignVoltage;"
             "}"
             "} else { [pscustomobject]@{ Present=$false } }"
             " | ConvertTo-Json -Compress"
@@ -178,6 +227,7 @@ def get_battery_info():
             details.append(f"Status: {status}")
         return {
             "status": "; ".join(details) if details else "Battery detected",
+            "type": windows_battery_type(battery.get("Chemistry")),
             "health": "Not reported",
             "cycles": "Not reported",
         }
@@ -210,6 +260,9 @@ def get_battery_info():
         return {
             "health": f"{health}%",
             "cycles": str(cycles) if cycles is not None else "N/A",
+            "type": "Lithium-ion",
+            "design_capacity": f"{design} mAh",
+            "current_capacity": f"{current} mAh",
         }
 
     battery_paths = sorted(Path("/sys/class/power_supply").glob("BAT*"))
@@ -236,6 +289,10 @@ def get_battery_info():
         info["health"] = f"{health}%"
     except (ValueError, ZeroDivisionError):
         info["health"] = "N/A"
+    type_path = battery / "type"
+    info["type"] = type_path.read_text(encoding="utf-8").strip() if type_path.exists() else "Not reported"
+    info["design_capacity"] = f"{info['design_capacity']} microWh"
+    info["current_capacity"] = f"{info['current_capacity']} microWh"
     return info
 
 
@@ -250,6 +307,8 @@ def get_storage_info():
             "Size=$_.Size;"
             "Serial=$_.SerialNumber;"
             "Interface=$_.InterfaceType;"
+            "MediaType=$_.MediaType;"
+            "BusType=$_.BusType;"
             "SMART='Not reported'"
             "}"
             "} | ConvertTo-Json -Compress"
@@ -271,11 +330,12 @@ def get_storage_info():
                 {
                     "path": item.get("Path") or "Unknown",
                     "model": item.get("Model") or "Unknown",
-                    "size": format_bytes(item.get("Size"))
-                    if item.get("Size") is not None
-                    else "Unknown",
+                    "size": format_bytes(item.get("Size")) if item.get("Size") is not None else "Unknown",
+                    "capacity_theoretical": format_capacity(item.get("Size"))[0],
+                    "capacity_practical": format_capacity(item.get("Size"))[1],
                     "serial": item.get("Serial") or "Not reported",
                     "interface": item.get("Interface") or "Unknown",
+                    "type": item.get("MediaType") or item.get("BusType") or "Not reported",
                     "smart": item.get("SMART") or "Not reported",
                 }
             )
@@ -312,9 +372,9 @@ def get_storage_info():
                 {
                     "path": info.get("DeviceNode") or f"/dev/{identifier}",
                     "model": info.get("MediaName") or info.get("DeviceModel") or "Unknown",
-                    "size": format_bytes(info.get("TotalSize"))
-                    if isinstance(info.get("TotalSize"), (int, float))
-                    else "Unknown",
+                    "size": format_bytes(info.get("TotalSize")) if isinstance(info.get("TotalSize"), (int, float)) else "Unknown",
+                    "capacity_theoretical": format_capacity(info.get("TotalSize"))[0],
+                    "capacity_practical": format_capacity(info.get("TotalSize"))[1],
                     "serial": (
                         info.get("SerialNumber")
                         or info.get("DiskUUID")
@@ -322,6 +382,7 @@ def get_storage_info():
                         or "Not reported"
                     ),
                     "interface": info.get("Protocol") or "Unknown",
+                    "type": "SSD/NVMe" if "nvme" in str(info.get("Protocol", "")).lower() or "ssd" in str(info.get("MediaName", "")).lower() else (info.get("Protocol") or "Not reported"),
                     "smart": str(smart_status),
                 }
             )
@@ -334,7 +395,7 @@ def get_storage_info():
             "-d",
             "-b",
             "-o",
-            "NAME,MODEL,SIZE,TYPE,SERIAL,TRAN",
+            "NAME,MODEL,SIZE,TYPE,SERIAL,TRAN,ROTA",
         ]
     )
     disks = []
@@ -362,16 +423,24 @@ def get_storage_info():
         size_bytes = disk.get("size")
         try:
             size = format_bytes(int(size_bytes))
+            theoretical, practical = format_capacity(int(size_bytes))
         except (TypeError, ValueError):
             size = "Unknown"
+            theoretical, practical = "Unknown", "Unknown"
+
+        rotational = str(disk.get("rota", "")).lower() == "1"
+        storage_type = "HDD" if rotational else ("SSD" if disk.get("tran") else "SSD/Storage")
 
         disks.append(
             {
                 "path": device,
                 "model": disk.get("model") or "Unknown",
                 "size": size,
+                "capacity_theoretical": theoretical,
+                "capacity_practical": practical,
                 "serial": disk.get("serial") or "Unknown",
                 "interface": disk.get("tran") or "Unknown",
+                "type": storage_type,
                 "smart": smart_status,
             }
         )
@@ -391,6 +460,63 @@ def format_bytes(value):
     return f"{value} B"
 
 
+def format_decimal_bytes(value):
+    """Format a byte count using SI decimal units."""
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return "Not reported"
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    for unit in units:
+        if abs(size) < 1000.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(size)} {unit}"
+            return f"{size:.1f} {unit}"
+        size /= 1000.0
+    return f"{value} B"
+
+
+def format_capacity(value):
+    """Return theoretical (SI) and practical (binary) capacity labels."""
+    if value is None:
+        return "Not reported", "Not reported"
+    return format_decimal_bytes(value), format_bytes(value)
+
+
+def windows_memory_type(value):
+    """Translate SMBIOSMemoryType values returned by Windows CIM."""
+    types = {
+        20: "DDR",
+        21: "DDR2",
+        22: "DDR2 FB-DIMM",
+        24: "DDR3",
+        26: "DDR4",
+        34: "DDR5",
+    }
+    try:
+        return types.get(int(value), f"Type {value}")
+    except (TypeError, ValueError):
+        return "Not reported"
+
+
+def windows_battery_type(value):
+    """Translate Win32_Battery Chemistry values."""
+    types = {
+        1: "Other",
+        2: "Unknown",
+        3: "Lead-acid",
+        4: "Nickel-cadmium",
+        5: "Nickel-metal hydride",
+        6: "Lithium-ion",
+        7: "Zinc-air",
+        8: "Lithium-polymer",
+    }
+    try:
+        return types.get(int(value), f"Type {value}")
+    except (TypeError, ValueError):
+        return "Not reported"
+
+
 def escape(value):
     return html.escape(str(value), quote=True)
 
@@ -404,6 +530,9 @@ def build_sale_summary(system_info, battery_info, disks, wipe_log):
         battery_detail = f"{battery_info['cycles']} cycles"
     elif "status" in battery_info:
         battery_detail = battery_info["status"]
+    battery_detail = (
+        f"{battery_info.get('type', 'Type not reported')} | {battery_detail}"
+    )
 
     storage_statuses = [str(disk.get("smart", "Unknown")).lower() for disk in disks]
     if not disks:
@@ -452,7 +581,8 @@ def generate_html_report(
             "<tr>"
             f"<td>{escape(disk['path'])}</td>"
             f"<td>{escape(disk['model'])}</td>"
-            f"<td>{escape(disk['size'])}</td>"
+            f"<td>{escape(disk.get('type') or 'Not reported')}</td>"
+            f"<td>{escape(disk.get('capacity_theoretical') or disk['size'])}<br><small>Practical: {escape(disk.get('capacity_practical') or disk['size'])}</small></td>"
             f"<td>{escape(disk['serial'])}</td>"
             f"<td><strong>{escape(disk['smart'])}</strong></td>"
             "</tr>"
@@ -463,10 +593,21 @@ def generate_html_report(
     if "health" in battery_info:
         battery_html = (
             f"<p><strong>Health:</strong> {escape(battery_info['health'])} "
-            f"| <strong>Cycle Count:</strong> {escape(battery_info['cycles'])}</p>"
+            f"| <strong>Cycle Count:</strong> {escape(battery_info['cycles'])} "
+            f"| <strong>Type:</strong> {escape(battery_info.get('type') or 'Not reported')}</p>"
         )
+        design_capacity = battery_info.get("design_capacity")
+        current_capacity = battery_info.get("current_capacity")
+        if design_capacity or current_capacity:
+            battery_html += (
+                f"<p><strong>Design Capacity:</strong> {escape(design_capacity or 'Not reported')} "
+                f"| <strong>Current Capacity:</strong> {escape(current_capacity or 'Not reported')}</p>"
+            )
     else:
-        battery_html = f"<p>{escape(battery_info['status'])}</p>"
+        battery_html = (
+            f"<p>{escape(battery_info['status'])}"
+            f" | <strong>Type:</strong> {escape(battery_info.get('type') or 'Not reported')}</p>"
+        )
 
     cpu = system_info["cpu"]
     ram = system_info["ram_gb"]
@@ -527,14 +668,14 @@ def generate_html_report(
     <tr><th>Manufacturer &amp; Model</th><td>{escape(system_info['manufacturer'])} {escape(system_info['model'])}</td></tr>
     <tr><th>Serial Number</th><td>{escape(system_info['serial'])}</td></tr>
     <tr><th>Processor (CPU)</th><td>{escape(cpu_line.replace('Model name:', '').strip())}</td></tr>
-    <tr><th>Memory (RAM)</th><td>{escape(ram_line)}</td></tr>
+    <tr><th>Memory (RAM)</th><td>{escape(ram_line)}<br><small>Type: {escape(system_info.get('ram_type') or 'Not reported')} | Speed: {escape(system_info.get('ram_speed') or 'Not reported')} | {escape(system_info.get('ram_slots') or 'Configuration not reported')}</small></td></tr>
   </table>
   <h2>2. Battery Status</h2>
   {battery_html}
   <h2>3. Storage &amp; SMART Health</h2>
   <table>
-    <tr><th>Device</th><th>Model</th><th>Size</th><th>Serial</th><th>SMART Status</th></tr>
-    {disk_rows or '<tr><td colspan="5">No physical disks detected</td></tr>'}
+    <tr><th>Device</th><th>Model</th><th>Type</th><th>Theoretical / Practical Capacity</th><th>Serial</th><th>SMART Status</th></tr>
+    {disk_rows or '<tr><td colspan="6">No physical disks detected</td></tr>'}
   </table>
   <h2>4. Data Erasure Log</h2>
   <p><span class="badge">{escape(wipe_log)}</span></p>

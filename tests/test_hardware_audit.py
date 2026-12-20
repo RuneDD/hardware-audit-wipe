@@ -16,6 +16,11 @@ class FormatBytesTest(unittest.TestCase):
         self.assertEqual(hardware_audit.format_bytes(1024), "1.0 KiB")
         self.assertEqual(hardware_audit.format_bytes(1024 ** 3), "1.0 GiB")
 
+    def test_reports_decimal_and_binary_capacity(self):
+        theoretical, practical = hardware_audit.format_capacity(500_000_000_000)
+        self.assertEqual(theoretical, "500.0 GB")
+        self.assertEqual(practical, "465.7 GiB")
+
 
 class WipeConfirmationTest(unittest.TestCase):
     def test_direct_wipe_requires_confirmation_token(self):
@@ -83,6 +88,9 @@ class ReportTest(unittest.TestCase):
             "path": "/dev/test",
             "model": "Test Disk",
             "size": "1.0 GiB",
+            "type": "SSD",
+            "capacity_theoretical": "1.0 GB",
+            "capacity_practical": "1.0 GiB",
             "serial": "DISK123",
             "smart": "PASSED",
         }]
@@ -97,6 +105,8 @@ class ReportTest(unittest.TestCase):
         self.assertIn("DISK123", report)
         self.assertIn("Sale Readiness Overview", report)
         self.assertIn("Overall status", report)
+        self.assertIn("Theoretical / Practical Capacity", report)
+        self.assertIn("Type: Not reported", report)
 
 
 class MacOSTest(unittest.TestCase):
