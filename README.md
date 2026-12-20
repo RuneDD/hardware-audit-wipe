@@ -17,6 +17,17 @@ NVMe User Data Erase or a SATA/USB one-pass random and zero overwrite.
   storage technology or compliance requirement.
 - NVMe and SATA Secure Erase support is controller-dependent. Verify the
   resulting device state and SMART/SMART-like data independently.
+- Linux wipe operations require both `--confirm-wipe ERASE_DATA_PERMANENTLY`
+  and an exact interactive `WIPE /dev/...` response.
+- macOS and Windows wipe operations are not implemented.
+- Use `--wipe-dry-run` to inspect a planned wipe without executing any
+  destructive command.
+
+Example Linux dry-run:
+
+```bash
+python3 hardware-audit.py --wipe-dry-run /dev/nvme0n1 --out audit.html
+```
 
 ## macOS
 
@@ -78,7 +89,10 @@ sudo python3 hardware-audit.py --out laptop_report.html
 Audit and interactively erase a device:
 
 ```bash
-sudo python3 hardware-audit.py --wipe /dev/nvme0n1 --out certificate_SN1234.html
+sudo python3 hardware-audit.py \
+  --wipe /dev/nvme0n1 \
+  --confirm-wipe ERASE_DATA_PERMANENTLY \
+  --out certificate_SN1234.html
 ```
 
 Open the generated HTML in a browser and print or save it as PDF.

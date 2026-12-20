@@ -96,6 +96,7 @@ def get_system_info():
 
         return {
             "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "os": f"Windows {platform.release()}",
             "manufacturer": item.get("Manufacturer") or "",
             "model": item.get("Model") or "",
             "serial": item.get("Serial") or "",
@@ -126,6 +127,7 @@ def get_system_info():
         )
         return {
             "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "os": f"macOS {platform.mac_ver()[0]}",
             "manufacturer": "Apple",
             "model": model,
             "serial": item.get("serial_number") or "",
@@ -135,6 +137,7 @@ def get_system_info():
 
     return {
         "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "os": f"{platform.system()} {platform.release()}",
         "manufacturer": run_command(["dmidecode", "-s", "system-manufacturer"]),
         "model": run_command(["dmidecode", "-s", "system-product-name"]),
         "serial": run_command(["dmidecode", "-s", "system-serial-number"]),
@@ -392,6 +395,50 @@ def escape(value):
     return html.escape(str(value), quote=True)
 
 
+def build_sale_summary(system_info, battery_info, disks, wipe_log):
+    """Build a concise, print-friendly resale condition overview."""
+    battery_status = "Not reported"
+    battery_detail = "No battery data available"
+    if "health" in battery_info:
+        battery_status = battery_info["health"]
+        battery_detail = f"{battery_info['cycles']} cycles"
+    elif "status" in battery_info:
+        battery_detail = battery_info["status"]
+
+    storage_statuses = [str(disk.get("smart", "Unknown")).lower() for disk in disks]
+    if not disks:
+        storage_status = "Not detected"
+    elif any("fail" in status or "bad" in status or "error" in status for status in storage_statuses):
+        storage_status = "Attention required"
+    elif any("pass" in status or "verified" in status or "good" in status for status in storage_statuses):
+        storage_status = "Healthy"
+    else:
+        storage_status = "Verify manually"
+
+    wipe_lower = wipe_log.lower()
+    if "successfully erased" in wipe_lower:
+        wipe_status = "Completed"
+    elif "aborted" in wipe_lower or "failed" in wipe_lower:
+        wipe_status = "Attention required"
+    else:
+        wipe_status = "Not performed"
+
+    if storage_status == "Attention required" or wipe_status == "Attention required":
+        overall = "Attention required"
+    elif not disks:
+        overall = "Needs verification"
+    else:
+        overall = "Ready for resale review"
+
+    return {
+        "overall": overall,
+        "battery_status": battery_status,
+        "battery_detail": battery_detail,
+        "storage_status": storage_status,
+        "wipe_status": wipe_status,
+    }
+
+
 def generate_html_report(
     system_info,
     battery_info,
@@ -399,6 +446,7 @@ def generate_html_report(
     wipe_log="Hardware inspection only (no wipe performed)",
     output_file=DEFAULT_OUTPUT,
 ):
+    sale_summary = build_sale_summary(system_info, battery_info, disks, wipe_log)
     disk_rows = "".join(
         (
             "<tr>"
@@ -455,12 +503,25 @@ def generate_html_report(
     th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; font-size: 13px; }}
     th {{ background-color: #f4f4f4; }}
     .badge {{ background: #eef6ee; color: #1b5e20; padding: 4px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }}
+    .summary {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 20px 0; }}
+    .card {{ border: 1px solid #ddd; border-radius: 6px; padding: 12px; background: #fafafa; }}
+    .card strong {{ display: block; margin-bottom: 4px; }}
+    .overall {{ grid-column: 1 / -1; background: #edf5ff; border-color: #b8d3ef; }}
     .footer {{ margin-top: 40px; font-size: 12px; color: #666; border-top: 1px solid #eee; padding-top: 10px; }}
+    @media (max-width: 600px) {{ .summary {{ grid-template-columns: 1fr; }} .overall {{ grid-column: auto; }} }}
   </style>
 </head>
 <body>
   <h1>Hardware Audit &amp; Data Erasure Certificate</h1>
   <p><strong>Date:</strong> {escape(system_info['date'])} &nbsp;|&nbsp; <strong>Performed by:</strong> IntOps BV</p>
+  <h2>Sale Readiness Overview</h2>
+  <div class="summary">
+    <div class="card overall"><strong>Overall status</strong>{escape(sale_summary['overall'])}</div>
+    <div class="card"><strong>Device</strong>{escape(system_info.get('manufacturer') or 'Unknown')} {escape(system_info.get('model') or 'Unknown')}<br>{escape(system_info.get('os') or 'Operating system not reported')}</div>
+    <div class="card"><strong>Battery</strong>{escape(sale_summary['battery_status'])}<br>{escape(sale_summary['battery_detail'])}</div>
+    <div class="card"><strong>Storage</strong>{escape(sale_summary['storage_status'])}</div>
+    <div class="card"><strong>Data erasure</strong>{escape(sale_summary['wipe_status'])}</div>
+  </div>
   <h2>1. System Information</h2>
   <table>
     <tr><th>Manufacturer &amp; Model</th><td>{escape(system_info['manufacturer'])} {escape(system_info['model'])}</td></tr>
@@ -520,8 +581,16 @@ def validate_wipe_target(device):
     return path
 
 
-def wipe_disk_interactive(device, confirmation_input=input):
+def wipe_disk_interactive(
+    device,
+    confirmation_input=input,
+    confirmation_token=None,
+):
     """Safely confirm and erase one selected disk."""
+    if confirmation_token != "ERASE_DATA_PERMANENTLY":
+        print("[-] Destructive wipe refused: explicit CLI confirmation token is missing.")
+        return "Refused (missing confirmation token)"
+
     try:
         path = validate_wipe_target(device)
     except ValueError as exc:
@@ -568,6 +637,61 @@ def wipe_disk_interactive(device, confirmation_input=input):
     return f"Erase failed (exit code {result.returncode})"
 
 
+def build_wipe_plan(device):
+    """Describe a wipe command without executing any process."""
+    operating_system = platform.system()
+    if operating_system == "Windows":
+        return {
+            "supported": False,
+            "method": "Not implemented",
+            "command": [],
+            "reason": "Use a dedicated vendor or Windows recovery-environment tool.",
+        }
+    if operating_system == "Darwin":
+        return {
+            "supported": False,
+            "method": "Not implemented",
+            "command": [],
+            "reason": "Use an Apple-supported secure erase procedure.",
+        }
+
+    try:
+        path = validate_wipe_target(device)
+    except ValueError as exc:
+        return {
+            "supported": False,
+            "method": "Not available",
+            "command": [],
+            "reason": str(exc),
+        }
+
+    if "nvme" in str(path):
+        command = ["nvme", "format", str(path), "--ses=1", "--force"]
+        method = "NVMe format (User Data Erase)"
+    else:
+        command = ["shred", "-v", "-n", "1", "-z", str(path)]
+        method = "One-pass random and zero overwrite"
+    return {
+        "supported": True,
+        "method": method,
+        "command": command,
+        "reason": "Dry-run only; no destructive command was executed.",
+    }
+
+
+def dry_run_wipe(device):
+    """Validate and print an irreversible wipe plan without executing it."""
+    plan = build_wipe_plan(device)
+    print("[DRY-RUN] No destructive command was executed.")
+    print(f"[DRY-RUN] Target: {device}")
+    print(f"[DRY-RUN] Method: {plan['method']}")
+    print(f"[DRY-RUN] Reason: {plan['reason']}")
+    if plan["command"]:
+        print("[DRY-RUN] Command:")
+        print("  " + " ".join(plan["command"]))
+    return plan
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Hardware Audit & Secure Data Erasure CLI"
@@ -576,6 +700,16 @@ def build_parser():
         "--wipe",
         metavar="DEVICE",
         help="Target block device to securely erase (for example, /dev/nvme0n1)",
+    )
+    parser.add_argument(
+        "--confirm-wipe",
+        metavar="TOKEN",
+        help="Destructive-operation confirmation token",
+    )
+    parser.add_argument(
+        "--wipe-dry-run",
+        metavar="DEVICE",
+        help="Validate and display a wipe plan without executing it",
     )
     parser.add_argument(
         "--out",
@@ -587,6 +721,28 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    wipe_log = "Hardware inspection only (no wipe performed)"
+
+    if args.wipe_dry_run:
+        plan = dry_run_wipe(args.wipe_dry_run)
+        wipe_log = (
+            "DRY-RUN only: destructive wipe command was not executed"
+            if plan["supported"]
+            else f"DRY-RUN only: {plan['reason']}"
+        )
+
+    if args.wipe:
+        if args.wipe_dry_run:
+            print("[-] --wipe and --wipe-dry-run cannot be used together.", file=sys.stderr)
+            return 2
+        if args.confirm_wipe != "ERASE_DATA_PERMANENTLY":
+            print(
+                "[-] Destructive wipe refused: pass --confirm-wipe ERASE_DATA_PERMANENTLY "
+                "only after independently verifying the target.",
+                file=sys.stderr,
+            )
+            return 2
+
     if args.wipe:
         try:
             require_root()
@@ -598,10 +754,12 @@ def main(argv=None):
     system_info = get_system_info()
     battery_info = get_battery_info()
     disks = get_storage_info()
-    wipe_log = "Hardware inspection only (no wipe performed)"
 
     if args.wipe:
-        wipe_log = wipe_disk_interactive(args.wipe)
+        wipe_log = wipe_disk_interactive(
+            args.wipe,
+            confirmation_token=args.confirm_wipe,
+        )
 
     generate_html_report(
         system_info,

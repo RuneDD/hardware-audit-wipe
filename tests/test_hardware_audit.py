@@ -18,14 +18,54 @@ class FormatBytesTest(unittest.TestCase):
 
 
 class WipeConfirmationTest(unittest.TestCase):
+    def test_direct_wipe_requires_confirmation_token(self):
+        with patch.object(hardware_audit.subprocess, "run") as run_mock:
+            result = hardware_audit.wipe_disk_interactive("/dev/test")
+        self.assertIn("Refused", result)
+        run_mock.assert_not_called()
+
     def test_wrong_confirmation_aborts(self):
         with patch.object(hardware_audit, "validate_wipe_target", return_value=Path("/dev/test")):
             with patch.object(hardware_audit, "run_command", return_value="target"):
                 result = hardware_audit.wipe_disk_interactive(
                     "/dev/test",
                     confirmation_input=lambda prompt: "NO",
+                    confirmation_token="ERASE_DATA_PERMANENTLY",
                 )
         self.assertEqual(result, "Aborted by operator")
+
+    def test_wipe_requires_explicit_cli_confirmation(self):
+        with patch.object(hardware_audit, "platform", autospec=True) as platform_mock:
+            platform_mock.system.return_value = "Linux"
+            with patch.object(hardware_audit, "get_system_info", return_value={}):
+                with patch.object(hardware_audit, "get_battery_info", return_value={}):
+                    with patch.object(hardware_audit, "get_storage_info", return_value=[]):
+                        with patch.object(hardware_audit, "generate_html_report"):
+                            result = hardware_audit.main(["--wipe", "/dev/test"])
+        self.assertEqual(result, 2)
+
+    def test_linux_wipe_dry_run_never_executes(self):
+        with patch.object(hardware_audit.platform, "system", return_value="Linux"):
+            with patch.object(hardware_audit, "validate_wipe_target", return_value=Path("/dev/nvme0n1")):
+                with patch.object(hardware_audit.subprocess, "run") as run_mock:
+                    plan = hardware_audit.build_wipe_plan("/dev/nvme0n1")
+        self.assertTrue(plan["supported"])
+        run_mock.assert_not_called()
+        self.assertIn("nvme", plan["command"])
+
+    def test_macos_wipe_dry_run_never_executes(self):
+        with patch.object(hardware_audit.platform, "system", return_value="Darwin"):
+            with patch.object(hardware_audit.subprocess, "run") as run_mock:
+                plan = hardware_audit.build_wipe_plan("/dev/disk0")
+        self.assertFalse(plan["supported"])
+        run_mock.assert_not_called()
+
+    def test_windows_wipe_dry_run_never_executes(self):
+        with patch.object(hardware_audit.platform, "system", return_value="Windows"):
+            with patch.object(hardware_audit.subprocess, "run") as run_mock:
+                plan = hardware_audit.build_wipe_plan("\\\\.\\PHYSICALDRIVE0")
+        self.assertFalse(plan["supported"])
+        run_mock.assert_not_called()
 
 
 class ReportTest(unittest.TestCase):
@@ -55,6 +95,8 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Test &amp; Co", report)
         self.assertIn("&lt;Test Model&gt;", report)
         self.assertIn("DISK123", report)
+        self.assertIn("Sale Readiness Overview", report)
+        self.assertIn("Overall status", report)
 
 
 class MacOSTest(unittest.TestCase):
