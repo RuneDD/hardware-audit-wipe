@@ -330,6 +330,7 @@ def get_storage_info():
                 {
                     "path": item.get("Path") or "Unknown",
                     "model": item.get("Model") or "Unknown",
+                    "raw_size_bytes": item.get("Size"),
                     "size": format_bytes(item.get("Size")) if item.get("Size") is not None else "Unknown",
                     "capacity_theoretical": format_capacity(item.get("Size"))[0],
                     "capacity_practical": format_capacity(item.get("Size"))[1],
@@ -363,6 +364,9 @@ def get_storage_info():
             except (plistlib.InvalidFileException, ValueError):
                 continue
 
+            if info.get("VirtualOrPhysical") == "Virtual":
+                continue
+
             smart_status = (
                 info.get("SMARTStatus")
                 or info.get("SmartStatus")
@@ -372,6 +376,7 @@ def get_storage_info():
                 {
                     "path": info.get("DeviceNode") or f"/dev/{identifier}",
                     "model": info.get("MediaName") or info.get("DeviceModel") or "Unknown",
+                    "raw_size_bytes": info.get("TotalSize"),
                     "size": format_bytes(info.get("TotalSize")) if isinstance(info.get("TotalSize"), (int, float)) else "Unknown",
                     "capacity_theoretical": format_capacity(info.get("TotalSize"))[0],
                     "capacity_practical": format_capacity(info.get("TotalSize"))[1],
@@ -435,6 +440,7 @@ def get_storage_info():
             {
                 "path": device,
                 "model": disk.get("model") or "Unknown",
+                "raw_size_bytes": int(size_bytes) if size_bytes is not None else None,
                 "size": size,
                 "capacity_theoretical": theoretical,
                 "capacity_practical": practical,
@@ -517,6 +523,54 @@ def windows_battery_type(value):
         return "Not reported"
 
 
+def marketed_storage_capacity(model, raw_bytes):
+    """Estimate marketed capacity for model names that encode an Apple SSD size."""
+    import re
+
+    match = re.search(r"\bAP(?:0)?([0-9]{3,4})[A-Z]*\b", str(model), re.IGNORECASE)
+    if match:
+        digits = int(match.group(1))
+        if 128 <= digits <= 8192:
+            return f"{digits} GB"
+    return format_capacity(raw_bytes)[0] if raw_bytes is not None else "Not reported"
+
+
+def build_storage_totals(disks):
+    """Group physical disks by model and storage type and sum their capacity."""
+    groups = {}
+    for disk in disks:
+        model = str(disk.get("model") or "Unknown")
+        storage_type = str(disk.get("type") or "Not reported")
+        key = (model, storage_type)
+        group = groups.setdefault(
+            key,
+            {
+                "model": model,
+                "type": storage_type,
+                "count": 0,
+                "raw_bytes": 0,
+            },
+        )
+        group["count"] += 1
+        try:
+            group["raw_bytes"] += int(disk.get("raw_size_bytes") or 0)
+        except (TypeError, ValueError):
+            pass
+
+    totals = []
+    for group in groups.values():
+        raw_bytes = group["raw_bytes"] or None
+        totals.append(
+            {
+                **group,
+                "marketed": marketed_storage_capacity(group["model"], raw_bytes),
+                "theoretical": format_capacity(raw_bytes)[0],
+                "practical": format_capacity(raw_bytes)[1],
+            }
+        )
+    return sorted(totals, key=lambda item: (item["model"].lower(), item["type"].lower()))
+
+
 def escape(value):
     return html.escape(str(value), quote=True)
 
@@ -544,6 +598,15 @@ def build_sale_summary(system_info, battery_info, disks, wipe_log):
     else:
         storage_status = "Verify manually"
 
+    storage_totals = build_storage_totals(disks)
+    storage_detail = ", ".join(
+        (
+            f"{total['count']}x {total['model']} "
+            f"({total['marketed']})"
+        )
+        for total in storage_totals
+    ) or "No physical storage detected"
+
     wipe_lower = wipe_log.lower()
     if "successfully erased" in wipe_lower:
         wipe_status = "Completed"
@@ -564,6 +627,7 @@ def build_sale_summary(system_info, battery_info, disks, wipe_log):
         "battery_status": battery_status,
         "battery_detail": battery_detail,
         "storage_status": storage_status,
+        "storage_detail": storage_detail,
         "wipe_status": wipe_status,
     }
 
@@ -576,6 +640,20 @@ def generate_html_report(
     output_file=DEFAULT_OUTPUT,
 ):
     sale_summary = build_sale_summary(system_info, battery_info, disks, wipe_log)
+    storage_totals = build_storage_totals(disks)
+    storage_total_rows = "".join(
+        (
+            "<tr>"
+            f"<td>{escape(total['model'])}</td>"
+            f"<td>{escape(total['type'])}</td>"
+            f"<td>{escape(total['count'])}</td>"
+            f"<td><strong>{escape(total['marketed'])}</strong>"
+            f"<br><small>Combined: {escape(total['theoretical'])} decimal / "
+            f"{escape(total['practical'])} binary</small></td>"
+            "</tr>"
+        )
+        for total in storage_totals
+    )
     disk_rows = "".join(
         (
             "<tr>"
@@ -660,7 +738,7 @@ def generate_html_report(
     <div class="card overall"><strong>Overall status</strong>{escape(sale_summary['overall'])}</div>
     <div class="card"><strong>Device</strong>{escape(system_info.get('manufacturer') or 'Unknown')} {escape(system_info.get('model') or 'Unknown')}<br>{escape(system_info.get('os') or 'Operating system not reported')}</div>
     <div class="card"><strong>Battery</strong>{escape(sale_summary['battery_status'])}<br>{escape(sale_summary['battery_detail'])}</div>
-    <div class="card"><strong>Storage</strong>{escape(sale_summary['storage_status'])}</div>
+    <div class="card"><strong>Storage</strong>{escape(sale_summary['storage_status'])}<br>{escape(sale_summary['storage_detail'])}</div>
     <div class="card"><strong>Data erasure</strong>{escape(sale_summary['wipe_status'])}</div>
   </div>
   <h2>1. System Information</h2>
@@ -672,12 +750,17 @@ def generate_html_report(
   </table>
   <h2>2. Battery Status</h2>
   {battery_html}
-  <h2>3. Storage &amp; SMART Health</h2>
+  <h2>3. Total SSD / HDD Capacity</h2>
+  <table>
+    <tr><th>Storage Model</th><th>Type</th><th>Devices</th><th>Total Capacity</th></tr>
+    {storage_total_rows or '<tr><td colspan="4">No physical storage detected</td></tr>'}
+  </table>
+  <h2>4. Storage &amp; SMART Health</h2>
   <table>
     <tr><th>Device</th><th>Model</th><th>Type</th><th>Theoretical / Practical Capacity</th><th>Serial</th><th>SMART Status</th></tr>
     {disk_rows or '<tr><td colspan="6">No physical disks detected</td></tr>'}
   </table>
-  <h2>4. Data Erasure Log</h2>
+  <h2>5. Data Erasure Log</h2>
   <p><span class="badge">{escape(wipe_log)}</span></p>
   <div class="footer">IntOps BV &mdash; Hardware &amp; Data Security Check. This report was generated locally on the audited device.</div>
 </body>

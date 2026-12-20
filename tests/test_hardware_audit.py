@@ -21,6 +21,25 @@ class FormatBytesTest(unittest.TestCase):
         self.assertEqual(theoretical, "500.0 GB")
         self.assertEqual(practical, "465.7 GiB")
 
+    def test_groups_storage_totals(self):
+        disks = [
+            {"model": "Test SSD", "type": "SSD", "raw_size_bytes": 500_000_000_000},
+            {"model": "Test SSD", "type": "SSD", "raw_size_bytes": 500_000_000_000},
+        ]
+        totals = hardware_audit.build_storage_totals(disks)
+        self.assertEqual(totals[0]["count"], 2)
+        self.assertEqual(totals[0]["theoretical"], "1.0 TB")
+        self.assertEqual(totals[0]["practical"], "931.3 GiB")
+
+    def test_marks_apple_ssd_marketed_capacity(self):
+        disks = [{
+            "model": "APPLE SSD AP0512Z",
+            "type": "SSD/NVMe",
+            "raw_size_bytes": 500_277_792_768,
+        }]
+        totals = hardware_audit.build_storage_totals(disks)
+        self.assertEqual(totals[0]["marketed"], "512 GB")
+
 
 class WipeConfirmationTest(unittest.TestCase):
     def test_direct_wipe_requires_confirmation_token(self):
@@ -107,6 +126,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Overall status", report)
         self.assertIn("Theoretical / Practical Capacity", report)
         self.assertIn("Type: Not reported", report)
+        self.assertIn("Total SSD / HDD Capacity", report)
 
 
 class MacOSTest(unittest.TestCase):

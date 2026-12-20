@@ -6,7 +6,8 @@ available, and generates a printable HTML audit report.
 
 Reports include sale-readiness status, RAM type and speed, battery type and
 health/cycle data, storage type, and both decimal (theoretical) and binary
-(practical) disk capacities.
+(practical) disk capacities. Physical storage is also summarized by model and
+type so all SSD/HDD capacity is visible as a total, rather than only per device.
 
 An optional wipe mode provides a deliberately strict confirmation flow for
 NVMe User Data Erase or a SATA/USB one-pass random and zero overwrite.
