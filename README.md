@@ -12,6 +12,20 @@ type so all SSD/HDD capacity is visible as a total, rather than only per device.
 An optional wipe mode provides a deliberately strict confirmation flow for
 NVMe User Data Erase or a SATA/USB one-pass random and zero overwrite.
 
+## Platform support
+
+| Platform | Hardware audit/report | Destructive wipe |
+| --- | --- | --- |
+| Linux | Supported | Supported for selected unmounted block devices |
+| macOS | Supported | Not currently implemented |
+| Windows | Supported | Not currently implemented |
+
+The wipe implementation is therefore Linux-only at present. macOS and Windows
+reports can be generated normally, but `--wipe` exits safely without erasing a
+disk. This is intentional: wiping behavior depends heavily on the storage
+controller, operating system, boot environment, mounted volumes, and recovery
+mechanisms.
+
 ## Safety
 
 - Wiping is destructive and cannot be undone.
@@ -47,6 +61,13 @@ hardware, battery, and storage information. Interactive wiping is intentionally
 not implemented because macOS disk and Secure Erase behavior depends on the
 device, storage controller, and operating system recovery environment.
 
+Future macOS wipe support would require an OS-specific implementation and a
+carefully separated recovery workflow. Modern internal SSDs and APFS containers
+may need to be handled through Apple-supported recovery tools, such as macOS
+Recovery or Apple Configurator, rather than by overwriting them while macOS is
+running. Mounted system containers must be excluded and the final sanitization
+method verified for the exact model.
+
 ## Windows
 
 Run the audit from a regular terminal:
@@ -61,6 +82,12 @@ system, battery, and physical-disk information. No Python packages are required.
 Interactive wiping is intentionally not implemented on Windows. Use a dedicated
 vendor or Windows recovery-environment data sanitization tool and verify the
 selected target independently before and after the operation.
+
+Future Windows wipe support could use OS-specific methods such as `diskpart
+clean` or vendor/NVMe/secure-erase tools. It would require a second
+physical-drive identification pass, mounted-volume and boot-device protection,
+and preferably execution from a Windows recovery environment. It must not use
+the audit script while the target is the currently booted system disk.
 
 ## Linux requirements
 
