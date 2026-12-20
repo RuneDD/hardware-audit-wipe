@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Collect local hardware diagnostics and optionally erase a selected disk."""
+
+import argparse
+import datetime
+import html
+import json
+import os
+import platform
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+
+
+DEFAULT_OUTPUT = "audit_report.html"
+
+
+def run_command(command, timeout=30):
+    """Run a command without a shell and return its combined text output."""
+    executable = shutil.which(command[0])
+    if executable is None:
+        return ""
+
+    try:
+        result = subprocess.run(
+            [executable, *command[1:]],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Error: {exc}"
+
+    output = result.stdout.strip()
+    if result.returncode != 0:
+        error = result.stderr.strip()
+        if error:
+            return f"Error: {error}"
+        if output:
+            return f"Error: {output}"
+        return f"Error: command exited with status {result.returncode}"
+    return output
+
+
+def require_root():
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise PermissionError(
+            "This script must be run as root (sudo) to access hardware and disk information."
+        )
+
+
+def get_system_info():
+    """Collect basic system hardware information."""
+    if platform.system() == "Darwin":
+        hardware = run_command(
+            ["system_profiler", "SPHardwareDataType", "-json"],
+            timeout=60,
+        )
+        try:
+            hardware_data = json.loads(hardware)
+            item = hardware_data.get("SPHardwareDataType", [{}])[0]
+        except (json.JSONDecodeError, IndexError):
+            item = {}
+
+        model = item.get("machine_model") or item.get("machine_name") or ""
+        memory = item.get("physical_memory") or ""
+        chip = (
+            item.get("chip")
+            or item.get("chip_type")
+            or item.get("cpu_type")
+            or ""
+        )
+        return {
+            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "manufacturer": "Apple",
+            "model": model,
+            "serial": item.get("serial_number") or "",
+            "cpu": chip,
+            "ram_gb": memory,
+        }
+
+    return {
+        "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "manufacturer": run_command(["dmidecode", "-s", "system-manufacturer"]),
+        "model": run_command(["dmidecode", "-s", "system-product-name"]),
+        "serial": run_command(["dmidecode", "-s", "system-serial-number"]),
+        "cpu": run_command(["lscpu"]),
+        "ram_gb": run_command(["free", "-g"]),
+    }
+
+
+def get_battery_info():
+    """Read battery health directly from the Linux power supply sysfs."""
+    if platform.system() == "Darwin":
+        raw = run_command(["ioreg", "-r", "-c", "AppleSmartBattery", "-a"], timeout=30)
+        if not raw:
+            return {"status": "No battery detected (desktop or missing battery)"}
+        try:
+            entries = plistlib.loads(raw.encode("utf-8"))
+            battery = entries[0] if entries else {}
+        except (plistlib.InvalidFileException, ValueError, IndexError):
+            return {"status": "Battery status could not be read"}
+
+        design = battery.get("DesignCapacity")
+        current = (
+            battery.get("NominalChargeCapacity")
+            or battery.get("AppleRawMaxCapacity")
+            or battery.get("MaxCapacity")
+        )
+        cycles = battery.get("CycleCount")
+        if design is None or current is None:
+            return {"status": "Battery information is not available"}
+
+        try:
+            health = round((int(current) / int(design)) * 100, 1)
+        except (TypeError, ValueError, ZeroDivisionError):
+            health = "N/A"
+
+        return {
+            "health": f"{health}%",
+            "cycles": str(cycles) if cycles is not None else "N/A",
+        }
+
+    battery_paths = sorted(Path("/sys/class/power_supply").glob("BAT*"))
+    if not battery_paths:
+        return {"status": "No battery detected (desktop or missing battery)"}
+
+    battery = battery_paths[0]
+    info = {}
+    for label, filename in (
+        ("cycles", "cycle_count"),
+        ("design_capacity", "energy_full_design"),
+        ("current_capacity", "energy_full"),
+    ):
+        path = battery / filename
+        if not path.exists() and filename.startswith("energy_"):
+            path = battery / filename.replace("energy_", "charge_", 1)
+        info[label] = path.read_text(encoding="utf-8").strip() if path.exists() else "N/A"
+
+    try:
+        health = round(
+            int(info["current_capacity"]) / int(info["design_capacity"]) * 100,
+            1,
+        )
+        info["health"] = f"{health}%"
+    except (ValueError, ZeroDivisionError):
+        info["health"] = "N/A"
+    return info
+
+
+def get_storage_info():
+    """List physical disks and retrieve available SMART health status."""
+    if platform.system() == "Darwin":
+        raw = run_command(["diskutil", "list", "-plist"], timeout=30)
+        if not raw:
+            return []
+        try:
+            disk_list = plistlib.loads(raw.encode("utf-8"))
+        except (plistlib.InvalidFileException, ValueError):
+            return []
+
+        disks = []
+        for identifier in disk_list.get("WholeDisks", []):
+            info_raw = run_command(
+                ["diskutil", "info", "-plist", identifier],
+                timeout=30,
+            )
+            if not info_raw:
+                continue
+            try:
+                info = plistlib.loads(info_raw.encode("utf-8"))
+            except (plistlib.InvalidFileException, ValueError):
+                continue
+
+            smart_status = (
+                info.get("SMARTStatus")
+                or info.get("SmartStatus")
+                or "Not reported"
+            )
+            disks.append(
+                {
+                    "path": info.get("DeviceNode") or f"/dev/{identifier}",
+                    "model": info.get("MediaName") or info.get("DeviceModel") or "Unknown",
+                    "size": format_bytes(info.get("TotalSize"))
+                    if isinstance(info.get("TotalSize"), (int, float))
+                    else "Unknown",
+                    "serial": (
+                        info.get("SerialNumber")
+                        or info.get("DiskUUID")
+                        or info.get("VolumeName")
+                        or "Not reported"
+                    ),
+                    "interface": info.get("Protocol") or "Unknown",
+                    "smart": str(smart_status),
+                }
+            )
+        return disks
+
+    disks_json = run_command(
+        [
+            "lsblk",
+            "-J",
+            "-d",
+            "-b",
+            "-o",
+            "NAME,MODEL,SIZE,TYPE,SERIAL,TRAN",
+        ]
+    )
+    disks = []
+    if not disks_json:
+        return disks
+
+    try:
+        data = json.loads(disks_json)
+    except json.JSONDecodeError:
+        return disks
+
+    for disk in data.get("blockdevices", []):
+        if disk.get("type") != "disk":
+            continue
+
+        device = f"/dev/{disk['name']}"
+        smart_output = run_command(["smartctl", "-H", device])
+        smart_status = "Unknown"
+        for line in smart_output.splitlines():
+            lower = line.lower()
+            if "test result" in lower or "health status" in lower:
+                smart_status = line.split(":", 1)[-1].strip()
+                break
+
+        size_bytes = disk.get("size")
+        try:
+            size = format_bytes(int(size_bytes))
+        except (TypeError, ValueError):
+            size = "Unknown"
+
+        disks.append(
+            {
+                "path": device,
+                "model": disk.get("model") or "Unknown",
+                "size": size,
+                "serial": disk.get("serial") or "Unknown",
+                "interface": disk.get("tran") or "Unknown",
+                "smart": smart_status,
+            }
+        )
+    return disks
+
+
+def format_bytes(value):
+    """Format a byte count using binary units."""
+    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+    size = float(value)
+    for unit in units:
+        if abs(size) < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(size)} {unit}"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{value} B"
+
+
+def escape(value):
+    return html.escape(str(value), quote=True)
+
+
+def generate_html_report(
+    system_info,
+    battery_info,
+    disks,
+    wipe_log="Hardware inspection only (no wipe performed)",
+    output_file=DEFAULT_OUTPUT,
+):
+    disk_rows = "".join(
+        (
+            "<tr>"
+            f"<td>{escape(disk['path'])}</td>"
+            f"<td>{escape(disk['model'])}</td>"
+            f"<td>{escape(disk['size'])}</td>"
+            f"<td>{escape(disk['serial'])}</td>"
+            f"<td><strong>{escape(disk['smart'])}</strong></td>"
+            "</tr>"
+        )
+        for disk in disks
+    )
+
+    if "health" in battery_info:
+        battery_html = (
+            f"<p><strong>Health:</strong> {escape(battery_info['health'])} "
+            f"| <strong>Cycle Count:</strong> {escape(battery_info['cycles'])}</p>"
+        )
+    else:
+        battery_html = f"<p>{escape(battery_info['status'])}</p>"
+
+    cpu = system_info["cpu"]
+    ram = system_info["ram_gb"]
+    if cpu:
+        cpu_line = next(
+            (line.strip() for line in cpu.splitlines() if "Model name:" in line),
+            cpu.splitlines()[0].strip(),
+        )
+    else:
+        cpu_line = "Unknown"
+    if ram:
+        ram_line = next(
+            (
+                f"{line.split()[1]} GB"
+                for line in ram.splitlines()
+                if line.startswith("Mem:")
+            ),
+            ram,
+        )
+    else:
+        ram_line = "Unknown"
+
+    report = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hardware Audit &amp; Data Erasure Report</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1a1a1a; max-width: 800px; margin: 40px auto; padding: 20px; border: 1px solid #e0e0e0; }}
+    h1 {{ border-bottom: 2px solid #000; padding-bottom: 10px; font-size: 22px; }}
+    h2 {{ margin-top: 25px; font-size: 16px; color: #333; }}
+    table {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
+    th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; font-size: 13px; }}
+    th {{ background-color: #f4f4f4; }}
+    .badge {{ background: #eef6ee; color: #1b5e20; padding: 4px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }}
+    .footer {{ margin-top: 40px; font-size: 12px; color: #666; border-top: 1px solid #eee; padding-top: 10px; }}
+  </style>
+</head>
+<body>
+  <h1>Hardware Audit &amp; Data Erasure Certificate</h1>
+  <p><strong>Date:</strong> {escape(system_info['date'])} &nbsp;|&nbsp; <strong>Performed by:</strong> IntOps BV</p>
+  <h2>1. System Information</h2>
+  <table>
+    <tr><th>Manufacturer &amp; Model</th><td>{escape(system_info['manufacturer'])} {escape(system_info['model'])}</td></tr>
+    <tr><th>Serial Number</th><td>{escape(system_info['serial'])}</td></tr>
+    <tr><th>Processor (CPU)</th><td>{escape(cpu_line.replace('Model name:', '').strip())}</td></tr>
+    <tr><th>Memory (RAM)</th><td>{escape(ram_line)}</td></tr>
+  </table>
+  <h2>2. Battery Status</h2>
+  {battery_html}
+  <h2>3. Storage &amp; SMART Health</h2>
+  <table>
+    <tr><th>Device</th><th>Model</th><th>Size</th><th>Serial</th><th>SMART Status</th></tr>
+    {disk_rows or '<tr><td colspan="5">No physical disks detected</td></tr>'}
+  </table>
+  <h2>4. Data Erasure Log</h2>
+  <p><span class="badge">{escape(wipe_log)}</span></p>
+  <div class="footer">IntOps BV &mdash; Hardware &amp; Data Security Check. This report was generated locally on the audited device.</div>
+</body>
+</html>
+"""
+
+    output_path = Path(output_file)
+    output_path.write_text(report, encoding="utf-8")
+    print(f"[+] Report saved to: {output_path}")
+
+
+def validate_wipe_target(device):
+    if platform.system() == "Darwin":
+        raise ValueError(
+            "Interactive disk wiping is not implemented on macOS; use a dedicated "
+            "Apple-supported secure erase procedure instead."
+        )
+
+    path = Path(device)
+    if not path.is_absolute():
+        raise ValueError("Wipe target must be an absolute /dev device path.")
+    if not path.exists():
+        raise ValueError(f"Device {device} not found.")
+    if not path.is_block_device():
+        raise ValueError(f"Target {device} is not a block device.")
+
+    mounts = run_command(["findmnt", "-rn", "-o", "SOURCE"])
+    if mounts:
+        mounted_sources = set(mounts.splitlines())
+        if str(path) in mounted_sources:
+            raise ValueError(f"Target {device} is mounted and cannot be erased safely.")
+        for source in mounted_sources:
+            if source.startswith(f"{path}"):
+                raise ValueError(f"A partition or mount on {device} is currently mounted.")
+
+    return path
+
+
+def wipe_disk_interactive(device, confirmation_input=input):
+    """Safely confirm and erase one selected disk."""
+    try:
+        path = validate_wipe_target(device)
+    except ValueError as exc:
+        print(f"[-] {exc}")
+        return f"Failed ({exc})"
+
+    print(f"\n[!] WARNING: All data on {device} will be permanently erased.")
+    target_info = run_command(
+        ["lsblk", "-d", "-o", "NAME,MODEL,SIZE,SERIAL", str(path)]
+    )
+    print(f"Target:\n{target_info}")
+    confirmation = confirmation_input(
+        f"Type exact string 'WIPE {device}' to proceed: "
+    )
+    if confirmation != f"WIPE {device}":
+        print("[-] Aborted.")
+        return "Aborted by operator"
+
+    if "nvme" in str(path):
+        if shutil.which("nvme") is None:
+            print("[-] nvme-cli is not installed.")
+            return "Erase failed (nvme-cli missing)"
+        print(f"[*] Starting NVMe User Data Erase on {device}...")
+        command = ["nvme", "format", str(path), "--ses=1", "--force"]
+        method = "NVMe Format (User Data Erase)"
+    else:
+        if shutil.which("shred") is None:
+            print("[-] shred is not installed.")
+            return "Erase failed (shred missing)"
+        print(f"[*] Starting SATA/USB wipe (one-pass random and zero fill) on {device}...")
+        command = ["shred", "-v", "-n", "1", "-z", str(path)]
+        method = "Shred (one-pass random and zero fill)"
+
+    try:
+        result = subprocess.run(command, check=False)
+    except OSError as exc:
+        print(f"[-] Erase failed: {exc}")
+        return f"Erase failed ({exc})"
+
+    if result.returncode == 0:
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        return f"Successfully erased on {timestamp} via {method}"
+
+    return f"Erase failed (exit code {result.returncode})"
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Hardware Audit & Secure Data Erasure CLI"
+    )
+    parser.add_argument(
+        "--wipe",
+        metavar="DEVICE",
+        help="Target block device to securely erase (for example, /dev/nvme0n1)",
+    )
+    parser.add_argument(
+        "--out",
+        default=DEFAULT_OUTPUT,
+        help=f"Output filename for the HTML report (default: {DEFAULT_OUTPUT})",
+    )
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.wipe:
+        try:
+            require_root()
+        except PermissionError as exc:
+            print(f"[-] {exc}", file=sys.stderr)
+            return 1
+
+    print("[*] Collecting hardware diagnostics...")
+    system_info = get_system_info()
+    battery_info = get_battery_info()
+    disks = get_storage_info()
+    wipe_log = "Hardware inspection only (no wipe performed)"
+
+    if args.wipe:
+        wipe_log = wipe_disk_interactive(args.wipe)
+
+    generate_html_report(
+        system_info,
+        battery_info,
+        disks,
+        wipe_log,
+        args.out,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
