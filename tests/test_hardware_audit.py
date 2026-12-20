@@ -80,5 +80,41 @@ class MacOSTest(unittest.TestCase):
                 hardware_audit.validate_wipe_target("/dev/disk0")
 
 
+class WindowsTest(unittest.TestCase):
+    def test_windows_system_info(self):
+        system_json = (
+            '{"Manufacturer":"Contoso","Model":"Laptop 14","Serial":"WIN123",'
+            '"CPU":"Example CPU","RAMBytes":17179869184}'
+        )
+        with patch.object(hardware_audit.platform, "system", return_value="Windows"):
+            with patch.object(hardware_audit, "run_powershell", return_value=system_json):
+                system = hardware_audit.get_system_info()
+
+        self.assertEqual(system["manufacturer"], "Contoso")
+        self.assertEqual(system["model"], "Laptop 14")
+        self.assertEqual(system["serial"], "WIN123")
+        self.assertEqual(system["cpu"], "Example CPU")
+        self.assertIn("GiB", system["ram_gb"])
+
+    def test_windows_storage_info(self):
+        storage_json = (
+            '[{"Path":"\\\\\\\\.\\\\PHYSICALDRIVE0","Model":"Test SSD",'
+            '"Size":1000000000,"Serial":"DISK123","Interface":"NVMe",'
+            '"SMART":"Not reported"}]'
+        )
+        with patch.object(hardware_audit.platform, "system", return_value="Windows"):
+            with patch.object(hardware_audit, "run_powershell", return_value=storage_json):
+                disks = hardware_audit.get_storage_info()
+
+        self.assertEqual(disks[0]["path"], "\\\\.\\PHYSICALDRIVE0")
+        self.assertEqual(disks[0]["model"], "Test SSD")
+        self.assertEqual(disks[0]["serial"], "DISK123")
+
+    def test_windows_wipe_is_rejected(self):
+        with patch.object(hardware_audit.platform, "system", return_value="Windows"):
+            with self.assertRaisesRegex(ValueError, "not implemented on Windows"):
+                hardware_audit.validate_wipe_target("\\\\.\\PHYSICALDRIVE0")
+
+
 if __name__ == "__main__":
     unittest.main()

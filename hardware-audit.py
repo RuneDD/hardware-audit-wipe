@@ -45,6 +45,27 @@ def run_command(command, timeout=30):
     return output
 
 
+def run_powershell(script):
+    """Run a PowerShell script and return JSON or text output."""
+    executable = shutil.which("pwsh") or shutil.which("powershell")
+    if executable is None:
+        return ""
+    try:
+        result = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Error: {exc}"
+
+    if result.returncode != 0:
+        return f"Error: {result.stderr.strip()}"
+    return result.stdout.strip()
+
+
 def require_root():
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         raise PermissionError(
@@ -54,6 +75,36 @@ def require_root():
 
 def get_system_info():
     """Collect basic system hardware information."""
+    if platform.system() == "Windows":
+        script = (
+            "$computer = Get-CimInstance Win32_ComputerSystem;"
+            "$processor = Get-CimInstance Win32_Processor | Select-Object -First 1;"
+            "$bios = Get-CimInstance Win32_BIOS;"
+            "[pscustomobject]@{"
+            "Manufacturer=$computer.Manufacturer;"
+            "Model=$computer.Model;"
+            "Serial=$bios.SerialNumber;"
+            "CPU=$processor.Name;"
+            "RAMBytes=$computer.TotalPhysicalMemory"
+            "} | ConvertTo-Json -Compress"
+        )
+        raw = run_powershell(script)
+        try:
+            item = json.loads(raw)
+        except json.JSONDecodeError:
+            item = {}
+
+        return {
+            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "manufacturer": item.get("Manufacturer") or "",
+            "model": item.get("Model") or "",
+            "serial": item.get("Serial") or "",
+            "cpu": item.get("CPU") or "",
+            "ram_gb": format_bytes(item.get("RAMBytes"))
+            if item.get("RAMBytes") is not None
+            else "",
+        }
+
     if platform.system() == "Darwin":
         hardware = run_command(
             ["system_profiler", "SPHardwareDataType", "-json"],
@@ -94,6 +145,40 @@ def get_system_info():
 
 def get_battery_info():
     """Read battery health directly from the Linux power supply sysfs."""
+    if platform.system() == "Windows":
+        script = (
+            "$battery = Get-CimInstance Win32_Battery | Select-Object -First 1;"
+            "if ($battery) {"
+            "[pscustomobject]@{"
+            "Present=$true;"
+            "Estimate=$battery.EstimatedChargeRemaining;"
+            "Status=$battery.Status;"
+            "}"
+            "} else { [pscustomobject]@{ Present=$false } }"
+            " | ConvertTo-Json -Compress"
+        )
+        raw = run_powershell(script)
+        try:
+            battery = json.loads(raw)
+        except json.JSONDecodeError:
+            return {"status": "Battery status could not be read"}
+
+        if not battery.get("Present"):
+            return {"status": "No battery detected (desktop or missing battery)"}
+
+        estimate = battery.get("Estimate")
+        status = battery.get("Status")
+        details = []
+        if estimate is not None:
+            details.append(f"Charge: {estimate}%")
+        if status:
+            details.append(f"Status: {status}")
+        return {
+            "status": "; ".join(details) if details else "Battery detected",
+            "health": "Not reported",
+            "cycles": "Not reported",
+        }
+
     if platform.system() == "Darwin":
         raw = run_command(["ioreg", "-r", "-c", "AppleSmartBattery", "-a"], timeout=30)
         if not raw:
@@ -153,6 +238,46 @@ def get_battery_info():
 
 def get_storage_info():
     """List physical disks and retrieve available SMART health status."""
+    if platform.system() == "Windows":
+        script = (
+            "Get-CimInstance Win32_DiskDrive | ForEach-Object {"
+            "[pscustomobject]@{"
+            "Path=$_.DeviceID;"
+            "Model=$_.Model;"
+            "Size=$_.Size;"
+            "Serial=$_.SerialNumber;"
+            "Interface=$_.InterfaceType;"
+            "SMART='Not reported'"
+            "}"
+            "} | ConvertTo-Json -Compress"
+        )
+        raw = run_powershell(script)
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+
+        if isinstance(items, dict):
+            items = [items]
+
+        disks = []
+        for item in items:
+            disks.append(
+                {
+                    "path": item.get("Path") or "Unknown",
+                    "model": item.get("Model") or "Unknown",
+                    "size": format_bytes(item.get("Size"))
+                    if item.get("Size") is not None
+                    else "Unknown",
+                    "serial": item.get("Serial") or "Not reported",
+                    "interface": item.get("Interface") or "Unknown",
+                    "smart": item.get("SMART") or "Not reported",
+                }
+            )
+        return disks
+
     if platform.system() == "Darwin":
         raw = run_command(["diskutil", "list", "-plist"], timeout=30)
         if not raw:
@@ -363,6 +488,12 @@ def generate_html_report(
 
 
 def validate_wipe_target(device):
+    if platform.system() == "Windows":
+        raise ValueError(
+            "Interactive disk wiping is not implemented on Windows; use a dedicated "
+            "vendor or recovery-environment data sanitization tool instead."
+        )
+
     if platform.system() == "Darwin":
         raise ValueError(
             "Interactive disk wiping is not implemented on macOS; use a dedicated "

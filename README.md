@@ -1,6 +1,6 @@
 # hardware-audit-wipe
 
-`hardware-audit-wipe` is a local Linux and macOS CLI for refurbished-device intake. It
+`hardware-audit-wipe` is a local Windows, Linux, and macOS CLI for refurbished-device intake. It
 collects system, battery, and storage information, retrieves SMART health where
 available, and generates a printable HTML audit report.
 
@@ -30,6 +30,21 @@ On macOS, the script uses `system_profiler`, `ioreg`, and `diskutil` to collect
 hardware, battery, and storage information. Interactive wiping is intentionally
 not implemented because macOS disk and Secure Erase behavior depends on the
 device, storage controller, and operating system recovery environment.
+
+## Windows
+
+Run the audit from a regular terminal:
+
+```powershell
+python hardware-audit.py --out laptop_report.html
+```
+
+On Windows, the script uses Windows PowerShell or PowerShell 7 plus CIM for
+system, battery, and physical-disk information. No Python packages are required.
+
+Interactive wiping is intentionally not implemented on Windows. Use a dedicated
+vendor or Windows recovery-environment data sanitization tool and verify the
+selected target independently before and after the operation.
 
 ## Linux requirements
 
