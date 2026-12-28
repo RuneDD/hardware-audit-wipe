@@ -36,14 +36,17 @@ jobs:
       - name: Refuse the disk this machine runs from
         if: runner.os == 'Linux'
         run: |
-          disk=$(lsblk -nrpo PKNAME,MOUNTPOINT | awk '$2 == "/" {print $1; exit}')
+          # There may be layers, such as device mapper, between the disk and "/".
+          root=$(lsblk -nrpo NAME,MOUNTPOINT | awk '$2 == "/" {print $1; exit}')
+          disk=$(lsblk -nrspo NAME,TYPE "$root" | awk '$2 == "disk" {print $1; exit}')
+          echo "Root file system: $root, on disk: $disk"
           test -b "$disk"
           if sudo "$(which python)" hardware-audit.py --wipe-dry-run "$disk" --out dry-run.html > dry-run.log; then
             echo "The system disk was accepted as a wipe target"
             exit 1
           fi
           cat dry-run.log
-          grep -q "is mounted at" dry-run.log
+          grep -Eq "is mounted at|is in use by" dry-run.log
       - name: Erase a virtual disk
         if: runner.os == 'Linux'
         run: |
