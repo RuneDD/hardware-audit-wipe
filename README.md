@@ -61,12 +61,11 @@ values are shown as "Not reported", "Unknown", or "N/A".
 On Ubuntu or Debian, including a live session:
 
 ```bash
-sudo apt install python3 util-linux dmidecode smartmontools nvme-cli coreutils
+sudo apt install python3 util-linux dmidecode smartmontools nvme-cli
 ```
 
 `smartmontools` is needed for disk health, `dmidecode` for serial and memory
-details, `nvme-cli` to erase NVMe disks, and `coreutils` (`shred`) to erase other
-disks. The USB stick of common live distributions is left out of the report.
+details, and `nvme-cli` to erase NVMe disks. The USB stick of common live distributions is left out of the report.
 
 ## Options
 
@@ -74,7 +73,7 @@ disks. The USB stick of common live distributions is left out of the report.
 | --- | --- |
 | `--out FILE` | Report file (default: `audit_report.html`); an existing file is overwritten |
 | `--operator NAME` | Person or company to show as "Performed by" |
-| `--wipe-dry-run DEVICE` | Check a disk and show the erase command without running it |
+| `--wipe-dry-run DEVICE` | Check a disk and show the erase method without erasing anything |
 | `--wipe DEVICE` | Erase a whole disk (Linux only) |
 | `--confirm-wipe TOKEN` | Required with `--wipe` |
 | `--version` | Show the version |
@@ -121,13 +120,13 @@ The disk is checked again after you confirm.
 | Disk | Method |
 | --- | --- |
 | NVMe | `nvme format --ses=1` (User Data Erase) |
-| Other disks | `shred -n 1 -z` (one random pass, then zeros) |
+| Other disks | Overwrite the whole disk with random data, then with zeros |
 
-- The report records that the erase command finished without an error. The tool
+- The report records that the erase finished without an error. The tool
   does **not** verify the result by reading the disk back.
 - Overwriting cannot reach remapped sectors or spare SSD blocks. For SATA SSDs,
   prefer the manufacturer's secure erase tool.
-- The `shred` method is tested automatically on a virtual disk. The NVMe method
+- The overwrite method is tested automatically on a virtual disk. The NVMe method
   has only been tested with simulated commands, not on a real or virtual disk.
 - On some NVMe disks, formatting one namespace erases all of them.
 - The tool makes no claim of compliance with NIST SP 800-88 or any other

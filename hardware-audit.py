@@ -735,7 +735,7 @@ def generate_html_report(
         f" &nbsp;|&nbsp; <strong>Performed by:</strong> {escape(operator)}" if operator else ""
     )
     erasure_note = (
-        "<p><small>This records that the erase command completed without reporting an error. "
+        "<p><small>This records that the erase completed without reporting an error. "
         "The result was not independently verified. Overwriting cannot reach remapped sectors "
         "or spare blocks, particularly on SSDs.</small></p>"
         if sale_summary["wipe_status"] == "Completed"
@@ -868,16 +868,43 @@ def validate_wipe_target(device):
 
 
 def wipe_command(path):
-    """Return the erase command for a disk and a description of its method."""
+    """Return the external erase command, if any, and a description of the method."""
     if path.name.startswith("nvme"):
         return (
             ["nvme", "format", str(path), "--ses=1", "--force"],
             "NVMe Format (User Data Erase)",
         )
-    return (
-        ["shred", "-v", "-n", "1", "-z", str(path)],
-        "Shred (one-pass random and zero fill)",
-    )
+    return [], "Overwrite (one random pass, then zeros)"
+
+
+def overwrite_disk(path, chunk_size=4 * 1024 ** 2):
+    """Overwrite a whole disk with random data and then with zeros.
+
+    Done here because not every version of shred accepts block devices. The
+    exclusive open keeps the disk from being mounted while it is being erased.
+    """
+    descriptor = os.open(path, os.O_WRONLY | os.O_EXCL)
+    try:
+        size = os.lseek(descriptor, 0, os.SEEK_END)
+        if size <= 0:
+            raise OSError(errno.EIO, "Could not determine the disk size")
+        zeros = bytes(chunk_size)
+        for label, random_data in (("random", True), ("zeros", False)):
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            written = 0
+            reported = -1
+            while written < size:
+                length = min(chunk_size, size - written)
+                data = os.urandom(length) if random_data else zeros[:length]
+                written += os.write(descriptor, data)
+                percent = written * 100 // size
+                if percent // 5 > reported // 5 or written == size:
+                    # Flush first, so that progress reflects data on the disk.
+                    os.fsync(descriptor)
+                    print(f"    {label}: {percent}%", flush=True)
+                    reported = percent
+    finally:
+        os.close(descriptor)
 
 
 def wipe_disk_interactive(
@@ -897,7 +924,7 @@ def wipe_disk_interactive(
         return f"Failed ({exc})"
 
     command, method = wipe_command(path)
-    if shutil.which(command[0]) is None:
+    if command and shutil.which(command[0]) is None:
         print(f"[-] {command[0]} is not installed.")
         return f"Erase failed ({command[0]} missing)"
 
@@ -922,18 +949,22 @@ def wipe_disk_interactive(
         print(f"[-] {exc}")
         return f"Failed ({exc})"
 
-    print(f"[*] Erasing {path} via {method}...")
+    print(f"[*] Erasing {path} via {method}...", flush=True)
     try:
-        result = subprocess.run(command, check=False)
+        if command:
+            exit_code = subprocess.run(command, check=False).returncode
+        else:
+            overwrite_disk(path)
+            exit_code = 0
     except OSError as exc:
         print(f"[-] Erase failed: {exc}")
-        return f"Erase failed ({exc})"
+        return f"Erase failed ({exc}; {path} may be partially erased)"
     except KeyboardInterrupt:
         print("[-] Interrupted.")
         return f"Erase failed (interrupted; {path} may be partially erased)"
 
-    if result.returncode != 0:
-        return f"Erase failed (exit code {result.returncode})"
+    if exit_code != 0:
+        return f"Erase failed (exit code {exit_code})"
 
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     target = f"{path} ({identity})" if identity else str(path)

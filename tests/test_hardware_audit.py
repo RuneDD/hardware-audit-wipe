@@ -274,25 +274,46 @@ class WipeExecutionTest(unittest.TestCase):
         with patch.object(hardware_audit, "validate_wipe_target", side_effect=targets), \
                 patch.object(hardware_audit, "run_command", return_value="Disk SER1"), \
                 patch.object(hardware_audit.shutil, "which", return_value="/bin/tool"), \
+                patch.object(hardware_audit, "overwrite_disk", **run) as overwrite_mock, \
                 patch.object(hardware_audit.subprocess, "run", **run) as run_mock:
             result = hardware_audit.wipe_disk_interactive(
                 path, confirmation_input=answer,
                 confirmation_token="ERASE_DATA_PERMANENTLY",
             )
-        return result, run_mock
+        return result, run_mock if "nvme" in path else overwrite_mock
 
     def test_success_names_the_erased_disk(self):
         result, run_mock = self.wipe(return_value=Mock(returncode=0))
         self.assertTrue(result.startswith("Successfully erased /dev/sda (Disk SER1)"))
-        self.assertEqual(run_mock.call_args[0][0][-1], "/dev/sda")
+        run_mock.assert_called_once_with(Path("/dev/sda"))
 
     def test_nvme_uses_format(self):
         _, run_mock = self.wipe("/dev/nvme0n1", return_value=Mock(returncode=0))
         self.assertEqual(run_mock.call_args[0][0][:2], ["nvme", "format"])
 
     def test_nonzero_exit_and_interrupt_are_failures(self):
-        self.assertIn("failed", self.wipe(return_value=Mock(returncode=1))[0])
-        self.assertIn("partially", self.wipe(side_effect=KeyboardInterrupt)[0])
+        self.assertIn("failed", self.wipe("/dev/nvme0n1", return_value=Mock(returncode=1))[0])
+        for error in (KeyboardInterrupt, OSError(errno.EIO, "Input/output error")):
+            result = self.wipe(side_effect=error)[0]
+            self.assertIn("Erase failed", result)
+            self.assertIn("partially", result)
+
+    def test_overwrite_replaces_every_byte(self):
+        # The size is deliberately not a multiple of the chunk size.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "disk"
+            target.write_bytes(b"secret" * 1000)
+            passes = []
+            with patch.object(
+                hardware_audit.os, "fsync",
+                side_effect=lambda descriptor: passes.append(target.read_bytes()),
+            ):
+                hardware_audit.overwrite_disk(target, chunk_size=1024)
+            self.assertEqual(target.read_bytes(), bytes(6000))
+        # Halfway, the random pass had replaced everything with nonzero data.
+        self.assertTrue(any(
+            b"secret" not in content and content.count(0) < 200 for content in passes
+        ))
 
     def test_target_is_checked_again_after_confirmation(self):
         result, run_mock = self.wipe(targets=[Path("/dev/sda"), ValueError("now mounted")])
