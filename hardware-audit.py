@@ -3,67 +3,90 @@
 
 import argparse
 import datetime
+import errno
 import html
 import json
 import os
 import platform
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 
 
+__version__ = "1.0.0"
+
 DEFAULT_OUTPUT = "audit_report.html"
+WIPE_TOKEN = "ERASE_DATA_PERMANENTLY"
+POWER_SUPPLY_PATH = Path("/sys/class/power_supply")
+DMI_PATH = Path("/sys/class/dmi/id")
+# Where common live distributions mount the medium they booted from.
+LIVE_MOUNTPOINTS = {
+    "/cdrom",
+    "/run/archiso/bootmnt",
+    "/run/initramfs/live",
+    "/run/live/medium",
+}
 
 
-def run_command(command, timeout=30):
-    """Run a command without a shell and return its combined text output."""
+def run_command(command, timeout=30, allow_failure=False):
+    """Run a command without a shell and return its standard output.
+
+    Returns an empty string when the command is missing, times out, or fails.
+    With allow_failure, output is returned even if the exit status is nonzero.
+    """
     executable = shutil.which(command[0])
     if executable is None:
         return ""
 
+    env = dict(os.environ)
+    if platform.system() == "Linux":
+        env["LC_ALL"] = "C"
     try:
         result = subprocess.run(
             [executable, *command[1:]],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
             check=False,
             timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"Error: {exc}"
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
-    output = result.stdout.strip()
-    if result.returncode != 0:
-        error = result.stderr.strip()
-        if error:
-            return f"Error: {error}"
-        if output:
-            return f"Error: {output}"
-        return f"Error: command exited with status {result.returncode}"
-    return output
+    if result.returncode != 0 and not allow_failure:
+        return ""
+    return result.stdout.strip()
 
 
 def run_powershell(script):
-    """Run a PowerShell script and return JSON or text output."""
-    executable = shutil.which("pwsh") or shutil.which("powershell")
-    if executable is None:
-        return ""
-    try:
-        result = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"Error: {exc}"
+    """Run a PowerShell script and return its output, or an empty string."""
+    executable = "pwsh" if shutil.which("pwsh") else "powershell"
+    script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;" + script
+    return run_command(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        timeout=60,
+    )
 
-    if result.returncode != 0:
-        return f"Error: {result.stderr.strip()}"
-    return result.stdout.strip()
+
+def parse_json_object(raw):
+    """Parse a JSON object, returning an empty dict for anything else."""
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def read_text(path):
+    """Read a small sysfs-style file, returning an empty string on failure."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
 
 
 def require_root():
@@ -75,144 +98,146 @@ def require_root():
 
 def get_system_info():
     """Collect basic system hardware information."""
-    if platform.system() == "Windows":
-        script = (
-            "$computer = Get-CimInstance Win32_ComputerSystem;"
-            "$processor = Get-CimInstance Win32_Processor | Select-Object -First 1;"
-            "$bios = Get-CimInstance Win32_BIOS;"
-            "$memory = Get-CimInstance Win32_PhysicalMemory | Select-Object -First 1;"
-            "[pscustomobject]@{"
-            "Manufacturer=$computer.Manufacturer;"
-            "Model=$computer.Model;"
-            "Serial=$bios.SerialNumber;"
-            "CPU=$processor.Name;"
-            "RAMBytes=$computer.TotalPhysicalMemory;"
-            "RAMType=$memory.SMBIOSMemoryType;"
-            "RAMSpeed=$memory.Speed;"
-            "RAMSlots=($memory.Count)"
-            "} | ConvertTo-Json -Compress"
-        )
-        raw = run_powershell(script)
-        try:
-            item = json.loads(raw)
-        except json.JSONDecodeError:
-            item = {}
+    collectors = {"Windows": get_windows_system_info, "Darwin": get_macos_system_info}
+    info = collectors.get(platform.system(), get_linux_system_info)()
+    info["date"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    return info
 
-        return {
-            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "os": f"Windows {platform.release()}",
-            "manufacturer": item.get("Manufacturer") or "",
-            "model": item.get("Model") or "",
-            "serial": item.get("Serial") or "",
-            "cpu": item.get("CPU") or "",
-            "ram_gb": format_bytes(item.get("RAMBytes"))
-            if item.get("RAMBytes") is not None
-            else "",
-            "ram_type": windows_memory_type(item.get("RAMType")),
-            "ram_speed": f"{item.get('RAMSpeed')} MHz"
-            if item.get("RAMSpeed")
-            else "Not reported",
-            "ram_slots": "System memory module",
-        }
 
-    if platform.system() == "Darwin":
-        hardware = run_command(
-            ["system_profiler", "SPHardwareDataType", "-json"],
-            timeout=60,
-        )
-        try:
-            hardware_data = json.loads(hardware)
-            item = hardware_data.get("SPHardwareDataType", [{}])[0]
-        except (json.JSONDecodeError, IndexError):
-            item = {}
-
-        model = item.get("machine_model") or item.get("machine_name") or ""
-        memory = item.get("physical_memory") or ""
-        chip = (
-            item.get("chip")
-            or item.get("chip_type")
-            or item.get("cpu_type")
-            or ""
-        )
-        ram_details_raw = run_command(
-            ["system_profiler", "SPMemoryDataType", "-json"],
-            timeout=60,
-        )
-        ram_type = "Unified memory" if "Apple" in chip else "Not reported"
-        ram_speed = "Integrated"
-        try:
-            ram_details = json.loads(ram_details_raw)
-            ram_items = ram_details.get("SPMemoryDataType", [])
-            if ram_items:
-                text = json.dumps(ram_items)
-                if '"type"' in text.lower():
-                    ram_type = "DDR4/DDR5 or unified memory"
-                for key, value in ram_items[0].items():
-                    key_lower = str(key).lower()
-                    if "speed" in key_lower:
-                        ram_speed = str(value)
-        except json.JSONDecodeError:
-            pass
-        return {
-            "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "os": f"macOS {platform.mac_ver()[0]}",
-            "manufacturer": "Apple",
-            "model": model,
-            "serial": item.get("serial_number") or "",
-            "cpu": chip,
-            "ram_gb": memory,
-            "ram_type": ram_type,
-            "ram_speed": ram_speed,
-            "ram_slots": "Unified/soldered or system memory module",
-        }
-
-    ram_type = run_command(
-        ["dmidecode", "-t", "memory"],
-        timeout=30,
+def get_windows_system_info():
+    script = (
+        "$computer = Get-CimInstance Win32_ComputerSystem;"
+        "$processor = Get-CimInstance Win32_Processor | Select-Object -First 1;"
+        "$bios = Get-CimInstance Win32_BIOS;"
+        "$memory = @(Get-CimInstance Win32_PhysicalMemory);"
+        "[pscustomobject]@{"
+        "Manufacturer=$computer.Manufacturer;"
+        "Model=$computer.Model;"
+        "Serial=$bios.SerialNumber;"
+        "CPU=$processor.Name;"
+        "RAMBytes=$computer.TotalPhysicalMemory;"
+        "RAMInstalledBytes=($memory | Measure-Object -Property Capacity -Sum).Sum;"
+        "RAMType=($memory | Select-Object -First 1).SMBIOSMemoryType;"
+        "RAMSpeed=($memory | Select-Object -First 1).Speed;"
+        "RAMModules=$memory.Count"
+        "} | ConvertTo-Json -Compress"
     )
-    ram_type_match = "Not reported"
-    ram_speed_match = "Not reported"
-    for line in ram_type.splitlines():
-        line = line.strip()
-        if line.startswith("Type:") and line != "Type: Unknown":
-            ram_type_match = line.split(":", 1)[1].strip()
-        if line.startswith("Speed:") and "Unknown" not in line:
-            ram_speed_match = line.split(":", 1)[1].strip()
-
+    item = parse_json_object(run_powershell(script))
+    ram_bytes = item.get("RAMInstalledBytes") or item.get("RAMBytes")
     return {
-        "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "os": f"{platform.system()} {platform.release()}",
-        "manufacturer": run_command(["dmidecode", "-s", "system-manufacturer"]),
-        "model": run_command(["dmidecode", "-s", "system-product-name"]),
-        "serial": run_command(["dmidecode", "-s", "system-serial-number"]),
-        "cpu": run_command(["lscpu"]),
-        "ram_gb": run_command(["free", "-g"]),
-        "ram_type": ram_type_match,
-        "ram_speed": ram_speed_match,
-        "ram_slots": "System memory module",
+        "os": f"Windows {platform.release()}",
+        "manufacturer": item.get("Manufacturer") or "",
+        "model": item.get("Model") or "",
+        "serial": item.get("Serial") or "",
+        "cpu": (item.get("CPU") or "").strip(),
+        "ram_gb": format_bytes(ram_bytes) if ram_bytes else "",
+        "ram_type": windows_memory_type(item.get("RAMType")),
+        "ram_speed": f"{item['RAMSpeed']} MT/s" if item.get("RAMSpeed") else "",
+        "ram_slots": describe_modules(item.get("RAMModules")),
     }
 
 
+def get_macos_system_info():
+    hardware = parse_json_object(
+        run_command(["system_profiler", "SPHardwareDataType", "-json"], timeout=60)
+    )
+    item = (hardware.get("SPHardwareDataType") or [{}])[0]
+    memory = parse_json_object(
+        run_command(["system_profiler", "SPMemoryDataType", "-json"], timeout=60)
+    )
+
+    # Apple silicon reports one flat entry; Intel Macs nest modules in _items.
+    modules = []
+    for entry in memory.get("SPMemoryDataType") or []:
+        modules.extend(entry.get("_items") or [entry])
+    modules = [
+        module for module in modules
+        if module.get("dimm_type") not in (None, "", "empty")
+    ]
+    first = modules[0] if modules else {}
+
+    chip = item.get("chip") or item.get("chip_type") or item.get("cpu_type") or ""
+    return {
+        "os": f"macOS {platform.mac_ver()[0]}",
+        "manufacturer": "Apple",
+        "model": item.get("machine_model") or item.get("machine_name") or "",
+        "serial": item.get("serial_number") or "",
+        "cpu": chip,
+        "ram_gb": item.get("physical_memory") or "",
+        "ram_type": first.get("dimm_type") or "",
+        "ram_speed": first.get("dimm_speed") or "",
+        "ram_slots": "Unified memory" if "Apple" in chip else describe_modules(len(modules)),
+    }
+
+
+def get_linux_system_info():
+    memory = parse_dmidecode_memory(run_command(["dmidecode", "-t", "memory"]))
+    ram_bytes = memory["bytes"]
+    if not ram_bytes:
+        # Usable rather than installed memory, but available without root.
+        try:
+            ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        except (AttributeError, OSError, ValueError):
+            ram_bytes = 0
+
+    cpu = re.search(r"^\s*Model name:\s*(.+)$", run_command(["lscpu"]), re.MULTILINE)
+    return {
+        "os": f"{platform.system()} {platform.release()}",
+        "manufacturer": run_command(["dmidecode", "-s", "system-manufacturer"])
+        or read_text(DMI_PATH / "sys_vendor"),
+        "model": run_command(["dmidecode", "-s", "system-product-name"])
+        or read_text(DMI_PATH / "product_name"),
+        "serial": run_command(["dmidecode", "-s", "system-serial-number"]),
+        "cpu": cpu.group(1).strip() if cpu else "",
+        "ram_gb": format_bytes(ram_bytes) if ram_bytes else "",
+        "ram_type": memory["type"],
+        "ram_speed": memory["speed"],
+        "ram_slots": describe_modules(memory["count"]),
+    }
+
+
+def parse_dmidecode_memory(output):
+    """Summarize the installed modules in `dmidecode -t memory` output."""
+    units = {"MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+    summary = {"bytes": 0, "count": 0, "type": "", "speed": ""}
+    for block in output.split("Memory Device\n")[1:]:
+        fields = {}
+        for line in block.splitlines():
+            key, separator, value = line.strip().partition(":")
+            if separator:
+                fields.setdefault(key, value.strip())
+        size = re.fullmatch(r"(\d+) (MB|GB|TB)", fields.get("Size", ""))
+        if not size:
+            continue
+        summary["bytes"] += int(size.group(1)) * units[size.group(2)]
+        summary["count"] += 1
+        for name, field in (("type", "Type"), ("speed", "Speed")):
+            value = fields.get(field, "Unknown")
+            if not summary[name] and value != "Unknown":
+                summary[name] = value
+    return summary
+
+
+def describe_modules(count):
+    if not count:
+        return ""
+    return f"{count} memory module{'' if count == 1 else 's'}"
+
+
 def get_battery_info():
-    """Read battery health directly from the Linux power supply sysfs."""
+    """Collect battery health, type, and cycle count where available."""
     if platform.system() == "Windows":
         script = (
             "$battery = Get-CimInstance Win32_Battery | Select-Object -First 1;"
-            "if ($battery) {"
             "[pscustomobject]@{"
-            "Present=$true;"
+            "Present=[bool]$battery;"
             "Estimate=$battery.EstimatedChargeRemaining;"
             "Status=$battery.Status;"
-            "Chemistry=$battery.Chemistry;"
-            "DesignVoltage=$battery.DesignVoltage;"
-            "}"
-            "} else { [pscustomobject]@{ Present=$false } }"
-            " | ConvertTo-Json -Compress"
+            "Chemistry=$battery.Chemistry"
+            "} | ConvertTo-Json -Compress"
         )
-        raw = run_powershell(script)
-        try:
-            battery = json.loads(raw)
-        except json.JSONDecodeError:
+        battery = parse_json_object(run_powershell(script))
+        if not battery:
             return {"status": "Battery status could not be read"}
 
         if not battery.get("Present"):
@@ -253,46 +278,40 @@ def get_battery_info():
             return {"status": "Battery information is not available"}
 
         try:
-            health = round((int(current) / int(design)) * 100, 1)
+            health = f"{round(int(current) / int(design) * 100, 1)}%"
         except (TypeError, ValueError, ZeroDivisionError):
             health = "N/A"
 
         return {
-            "health": f"{health}%",
+            "health": health,
             "cycles": str(cycles) if cycles is not None else "N/A",
             "type": "Lithium-ion",
             "design_capacity": f"{design} mAh",
             "current_capacity": f"{current} mAh",
         }
 
-    battery_paths = sorted(Path("/sys/class/power_supply").glob("BAT*"))
+    battery_paths = sorted(POWER_SUPPLY_PATH.glob("BAT*"))
     if not battery_paths:
         return {"status": "No battery detected (desktop or missing battery)"}
 
+    # Firmware reports either energy (microwatt-hours) or charge (microamp-hours).
     battery = battery_paths[0]
-    info = {}
-    for label, filename in (
-        ("cycles", "cycle_count"),
-        ("design_capacity", "energy_full_design"),
-        ("current_capacity", "energy_full"),
-    ):
-        path = battery / filename
-        if not path.exists() and filename.startswith("energy_"):
-            path = battery / filename.replace("energy_", "charge_", 1)
-        info[label] = path.read_text(encoding="utf-8").strip() if path.exists() else "N/A"
-
+    prefix, unit = ("energy", "mWh")
+    if not (battery / "energy_full").exists():
+        prefix, unit = ("charge", "mAh")
+    info = {
+        "cycles": read_text(battery / "cycle_count") or "N/A",
+        "type": read_text(battery / "technology") or "Not reported",
+        "health": "N/A",
+    }
     try:
-        health = round(
-            int(info["current_capacity"]) / int(info["design_capacity"]) * 100,
-            1,
-        )
-        info["health"] = f"{health}%"
+        design = int(read_text(battery / f"{prefix}_full_design"))
+        current = int(read_text(battery / f"{prefix}_full"))
+        info["health"] = f"{round(current / design * 100, 1)}%"
+        info["design_capacity"] = f"{round(design / 1000)} {unit}"
+        info["current_capacity"] = f"{round(current / 1000)} {unit}"
     except (ValueError, ZeroDivisionError):
-        info["health"] = "N/A"
-    type_path = battery / "type"
-    info["type"] = type_path.read_text(encoding="utf-8").strip() if type_path.exists() else "Not reported"
-    info["design_capacity"] = f"{info['design_capacity']} microWh"
-    info["current_capacity"] = f"{info['current_capacity']} microWh"
+        pass
     return info
 
 
@@ -300,16 +319,20 @@ def get_storage_info():
     """List physical disks and retrieve available SMART health status."""
     if platform.system() == "Windows":
         script = (
+            "$physical = @(Get-PhysicalDisk -ErrorAction SilentlyContinue);"
             "Get-CimInstance Win32_DiskDrive | ForEach-Object {"
+            "$drive = $_;"
+            "$disk = $physical | Where-Object { $_.DeviceId -eq [string]$drive.Index }"
+            " | Select-Object -First 1;"
             "[pscustomobject]@{"
-            "Path=$_.DeviceID;"
-            "Model=$_.Model;"
-            "Size=$_.Size;"
-            "Serial=$_.SerialNumber;"
-            "Interface=$_.InterfaceType;"
-            "MediaType=$_.MediaType;"
-            "BusType=$_.BusType;"
-            "SMART='Not reported'"
+            "Path=$drive.DeviceID;"
+            "Model=$drive.Model;"
+            "Size=$drive.Size;"
+            "Serial=$drive.SerialNumber;"
+            "Interface=$drive.InterfaceType;"
+            "MediaType=[string]$disk.MediaType;"
+            "BusType=[string]$disk.BusType;"
+            "SMART=[string]$disk.HealthStatus"
             "}"
             "} | ConvertTo-Json -Compress"
         )
@@ -323,6 +346,7 @@ def get_storage_info():
 
         if isinstance(items, dict):
             items = [items]
+        items = items or []
 
         disks = []
         for item in items:
@@ -334,9 +358,9 @@ def get_storage_info():
                     "size": format_bytes(item.get("Size")) if item.get("Size") is not None else "Unknown",
                     "capacity_theoretical": format_capacity(item.get("Size"))[0],
                     "capacity_practical": format_capacity(item.get("Size"))[1],
-                    "serial": item.get("Serial") or "Not reported",
-                    "interface": item.get("Interface") or "Unknown",
-                    "type": item.get("MediaType") or item.get("BusType") or "Not reported",
+                    "serial": (item.get("Serial") or "Not reported").strip(),
+                    "interface": item.get("BusType") or item.get("Interface") or "Unknown",
+                    "type": item.get("MediaType") or "Not reported",
                     "smart": item.get("SMART") or "Not reported",
                 }
             )
@@ -364,7 +388,8 @@ def get_storage_info():
             except (plistlib.InvalidFileException, ValueError):
                 continue
 
-            if info.get("VirtualOrPhysical") == "Virtual":
+            protocol = info.get("BusProtocol") or info.get("Protocol") or "Unknown"
+            if info.get("VirtualOrPhysical") == "Virtual" or protocol == "Disk Image":
                 continue
 
             smart_status = (
@@ -380,77 +405,65 @@ def get_storage_info():
                     "size": format_bytes(info.get("TotalSize")) if isinstance(info.get("TotalSize"), (int, float)) else "Unknown",
                     "capacity_theoretical": format_capacity(info.get("TotalSize"))[0],
                     "capacity_practical": format_capacity(info.get("TotalSize"))[1],
-                    "serial": (
-                        info.get("SerialNumber")
-                        or info.get("DiskUUID")
-                        or info.get("VolumeName")
-                        or "Not reported"
-                    ),
-                    "interface": info.get("Protocol") or "Unknown",
-                    "type": "SSD/NVMe" if "nvme" in str(info.get("Protocol", "")).lower() or "ssd" in str(info.get("MediaName", "")).lower() else (info.get("Protocol") or "Not reported"),
+                    "serial": info.get("SerialNumber") or "Not reported",
+                    "interface": protocol,
+                    "type": {True: "SSD", False: "HDD"}.get(info.get("SolidState"), "Not reported"),
                     "smart": str(smart_status),
                 }
             )
         return disks
 
-    disks_json = run_command(
-        [
-            "lsblk",
-            "-J",
-            "-d",
-            "-b",
-            "-o",
-            "NAME,MODEL,SIZE,TYPE,SERIAL,TRAN,ROTA",
-        ]
+    # Without -d, lsblk includes partitions, which reveal the live medium.
+    raw = run_command(
+        ["lsblk", "-J", "-b", "-o", "NAME,MODEL,SIZE,TYPE,SERIAL,TRAN,ROTA,MOUNTPOINT"]
     )
     disks = []
-    if not disks_json:
-        return disks
-
-    try:
-        data = json.loads(disks_json)
-    except json.JSONDecodeError:
-        return disks
-
-    for disk in data.get("blockdevices", []):
-        if disk.get("type") != "disk":
+    for disk in parse_json_object(raw).get("blockdevices") or []:
+        try:
+            size_bytes = int(disk.get("size") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        if (
+            disk.get("type") != "disk"
+            or disk["name"].startswith("zram")
+            or not size_bytes
+            or any(node.get("mountpoint") in LIVE_MOUNTPOINTS for node in walk_devices(disk))
+        ):
             continue
 
         device = f"/dev/{disk['name']}"
-        smart_output = run_command(["smartctl", "-H", device])
-        smart_status = "Unknown"
-        for line in smart_output.splitlines():
-            lower = line.lower()
-            if "test result" in lower or "health status" in lower:
-                smart_status = line.split(":", 1)[-1].strip()
-                break
-
-        size_bytes = disk.get("size")
-        try:
-            size = format_bytes(int(size_bytes))
-            theoretical, practical = format_capacity(int(size_bytes))
-        except (TypeError, ValueError):
-            size = "Unknown"
-            theoretical, practical = "Unknown", "Unknown"
-
-        rotational = str(disk.get("rota", "")).lower() == "1"
-        storage_type = "HDD" if rotational else ("SSD" if disk.get("tran") else "SSD/Storage")
-
+        # smartctl uses its exit status as a bit mask, also for failing disks.
+        smart_output = run_command(["smartctl", "-H", device], allow_failure=True)
+        smart = re.search(
+            r"^.*(?:test result|health status):\s*(.+)$",
+            smart_output,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        theoretical, practical = format_capacity(size_bytes)
+        # lsblk prints ROTA as a boolean or, in older releases, as "0"/"1".
+        rotational = str(disk.get("rota")).lower() in ("1", "true")
         disks.append(
             {
                 "path": device,
                 "model": disk.get("model") or "Unknown",
-                "raw_size_bytes": int(size_bytes) if size_bytes is not None else None,
-                "size": size,
+                "raw_size_bytes": size_bytes,
+                "size": format_bytes(size_bytes),
                 "capacity_theoretical": theoretical,
                 "capacity_practical": practical,
                 "serial": disk.get("serial") or "Unknown",
                 "interface": disk.get("tran") or "Unknown",
-                "type": storage_type,
-                "smart": smart_status,
+                "type": "HDD" if rotational else "SSD",
+                "smart": smart.group(1).strip() if smart else "Unknown",
             }
         )
     return disks
+
+
+def walk_devices(device):
+    """Yield an lsblk device and everything stacked on top of it."""
+    yield device
+    for child in device.get("children") or []:
+        yield from walk_devices(child)
 
 
 def format_bytes(value):
@@ -490,19 +503,21 @@ def format_capacity(value):
 
 
 def windows_memory_type(value):
-    """Translate SMBIOSMemoryType values returned by Windows CIM."""
+    """Translate SMBIOS memory type codes returned by Windows CIM."""
     types = {
-        20: "DDR",
-        21: "DDR2",
-        22: "DDR2 FB-DIMM",
+        18: "DDR",
+        19: "DDR2",
+        20: "DDR2 FB-DIMM",
         24: "DDR3",
         26: "DDR4",
+        27: "LPDDR",
+        28: "LPDDR2",
+        29: "LPDDR3",
+        30: "LPDDR4",
         34: "DDR5",
+        35: "LPDDR5",
     }
-    try:
-        return types.get(int(value), f"Type {value}")
-    except (TypeError, ValueError):
-        return "Not reported"
+    return types.get(value, "Not reported")
 
 
 def windows_battery_type(value):
@@ -523,15 +538,13 @@ def windows_battery_type(value):
         return "Not reported"
 
 
-def marketed_storage_capacity(model, raw_bytes):
+def marketed_storage_capacity(model, raw_bytes, count=1):
     """Estimate marketed capacity for model names that encode an Apple SSD size."""
-    import re
-
     match = re.search(r"\bAP(?:0)?([0-9]{3,4})[A-Z]*\b", str(model), re.IGNORECASE)
     if match:
         digits = int(match.group(1))
         if 128 <= digits <= 8192:
-            return f"{digits} GB"
+            return f"{digits * count} GB"
     return format_capacity(raw_bytes)[0] if raw_bytes is not None else "Not reported"
 
 
@@ -563,7 +576,9 @@ def build_storage_totals(disks):
         totals.append(
             {
                 **group,
-                "marketed": marketed_storage_capacity(group["model"], raw_bytes),
+                "marketed": marketed_storage_capacity(
+                    group["model"], raw_bytes, group["count"]
+                ),
                 "theoretical": format_capacity(raw_bytes)[0],
                 "practical": format_capacity(raw_bytes)[1],
             }
@@ -573,6 +588,18 @@ def build_storage_totals(disks):
 
 def escape(value):
     return html.escape(str(value), quote=True)
+
+
+def classify_health(status):
+    """Reduce a tool-specific disk health string to good, bad, or unknown."""
+    words = set(re.findall(r"[a-z]+", str(status).lower()))
+    if words & {"bad", "error", "unhealthy", "warning"} or any(
+        word.startswith("fail") for word in words
+    ):
+        return "bad"
+    if words & {"passed", "verified", "good", "ok", "healthy"}:
+        return "good"
+    return "unknown"
 
 
 def report_title(wipe_log):
@@ -597,12 +624,12 @@ def build_sale_summary(system_info, battery_info, disks, wipe_log):
         f"{battery_info.get('type', 'Type not reported')} | {battery_detail}"
     )
 
-    storage_statuses = [str(disk.get("smart", "Unknown")).lower() for disk in disks]
+    storage_health = [classify_health(disk.get("smart")) for disk in disks]
     if not disks:
         storage_status = "Not detected"
-    elif any("fail" in status or "bad" in status or "error" in status for status in storage_statuses):
+    elif "bad" in storage_health:
         storage_status = "Attention required"
-    elif any("pass" in status or "verified" in status or "good" in status for status in storage_statuses):
+    elif "unknown" not in storage_health:
         storage_status = "Healthy"
     else:
         storage_status = "Verify manually"
@@ -626,7 +653,7 @@ def build_sale_summary(system_info, battery_info, disks, wipe_log):
 
     if storage_status == "Attention required" or wipe_status == "Attention required":
         overall = "Attention required"
-    elif not disks:
+    elif storage_status != "Healthy":
         overall = "Needs verification"
     else:
         overall = "Ready for resale review"
@@ -647,7 +674,9 @@ def generate_html_report(
     disks,
     wipe_log="Hardware inspection only (no wipe performed)",
     output_file=DEFAULT_OUTPUT,
+    operator=None,
 ):
+    """Write the audit results to a self-contained HTML file."""
     sale_summary = build_sale_summary(system_info, battery_info, disks, wipe_log)
     report_title_text = report_title(wipe_log)
     storage_totals = build_storage_totals(disks)
@@ -693,30 +722,23 @@ def generate_html_report(
             )
     else:
         battery_html = (
-            f"<p>{escape(battery_info['status'])}"
+            f"<p>{escape(battery_info.get('status') or 'Not reported')}"
             f" | <strong>Type:</strong> {escape(battery_info.get('type') or 'Not reported')}</p>"
         )
 
-    cpu = system_info["cpu"]
-    ram = system_info["ram_gb"]
-    if cpu:
-        cpu_line = next(
-            (line.strip() for line in cpu.splitlines() if "Model name:" in line),
-            cpu.splitlines()[0].strip(),
-        )
-    else:
-        cpu_line = "Unknown"
-    if ram:
-        ram_line = next(
-            (
-                f"{line.split()[1]} GB"
-                for line in ram.splitlines()
-                if line.startswith("Mem:")
-            ),
-            ram,
-        )
-    else:
-        ram_line = "Unknown"
+    def system(key):
+        return escape(system_info.get(key) or "Not reported")
+
+    operator_html = (
+        f" &nbsp;|&nbsp; <strong>Performed by:</strong> {escape(operator)}" if operator else ""
+    )
+    erasure_note = (
+        "<p><small>This records that the erase command completed without reporting an error. "
+        "The result was not independently verified. Overwriting cannot reach remapped sectors "
+        "or spare blocks, particularly on SSDs.</small></p>"
+        if sale_summary["wipe_status"] == "Completed"
+        else ""
+    )
 
     report = f"""<!DOCTYPE html>
 <html lang="en">
@@ -742,21 +764,21 @@ def generate_html_report(
 </head>
 <body>
   <h1>{report_title_text}</h1>
-  <p><strong>Date:</strong> {escape(system_info['date'])} &nbsp;|&nbsp; <strong>Performed by:</strong> IntOps BV</p>
+  <p><strong>Date:</strong> {system('date')}{operator_html}</p>
   <h2>Sale Readiness Overview</h2>
   <div class="summary">
     <div class="card overall"><strong>Overall status</strong>{escape(sale_summary['overall'])}</div>
-    <div class="card"><strong>Device</strong>{escape(system_info.get('manufacturer') or 'Unknown')} {escape(system_info.get('model') or 'Unknown')}<br>{escape(system_info.get('os') or 'Operating system not reported')}</div>
+    <div class="card"><strong>Device</strong>{system('manufacturer')} {system('model')}<br>{system('os')}</div>
     <div class="card"><strong>Battery</strong>{escape(sale_summary['battery_status'])}<br>{escape(sale_summary['battery_detail'])}</div>
     <div class="card"><strong>Storage</strong>{escape(sale_summary['storage_status'])}<br>{escape(sale_summary['storage_detail'])}</div>
     <div class="card"><strong>Data erasure</strong>{escape(sale_summary['wipe_status'])}</div>
   </div>
   <h2>1. System Information</h2>
   <table>
-    <tr><th>Manufacturer &amp; Model</th><td>{escape(system_info['manufacturer'])} {escape(system_info['model'])}</td></tr>
-    <tr><th>Serial Number</th><td>{escape(system_info['serial'])}</td></tr>
-    <tr><th>Processor (CPU)</th><td>{escape(cpu_line.replace('Model name:', '').strip())}</td></tr>
-    <tr><th>Memory (RAM)</th><td>{escape(ram_line)}<br><small>Type: {escape(system_info.get('ram_type') or 'Not reported')} | Speed: {escape(system_info.get('ram_speed') or 'Not reported')} | {escape(system_info.get('ram_slots') or 'Configuration not reported')}</small></td></tr>
+    <tr><th>Manufacturer &amp; Model</th><td>{system('manufacturer')} {system('model')}</td></tr>
+    <tr><th>Serial Number</th><td>{system('serial')}</td></tr>
+    <tr><th>Processor (CPU)</th><td>{system('cpu')}</td></tr>
+    <tr><th>Memory (RAM)</th><td>{system('ram_gb')}<br><small>Type: {system('ram_type')} | Speed: {system('ram_speed')} | Configuration: {system('ram_slots')}</small></td></tr>
   </table>
   <h2>2. Battery Status</h2>
   {battery_html}
@@ -772,7 +794,8 @@ def generate_html_report(
   </table>
   <h2>5. Data Erasure Log</h2>
   <p><span class="badge">{escape(wipe_log)}</span></p>
-  <div class="footer">IntOps BV &mdash; Hardware &amp; Data Security Check. This report was generated locally on the audited device.</div>
+  {erasure_note}
+  <div class="footer">Generated locally on the audited device by hardware-audit-wipe {__version__}.</div>
 </body>
 </html>
 """
@@ -783,36 +806,76 @@ def generate_html_report(
 
 
 def validate_wipe_target(device):
-    if platform.system() == "Windows":
+    """Return the resolved disk path, or raise ValueError unless it is unused.
+
+    Every check fails closed: a disk whose state cannot be determined is refused.
+    """
+    system = platform.system()
+    if system == "Windows":
         raise ValueError(
             "Interactive disk wiping is not implemented on Windows; use a dedicated "
             "vendor or recovery-environment data sanitization tool instead."
         )
-
-    if platform.system() == "Darwin":
+    if system == "Darwin":
         raise ValueError(
             "Interactive disk wiping is not implemented on macOS; use a dedicated "
             "Apple-supported secure erase procedure instead."
         )
+    if system != "Linux":
+        raise ValueError(f"Disk wiping is not implemented on {system}.")
 
-    path = Path(device)
-    if not path.is_absolute():
+    if not Path(device).is_absolute():
         raise ValueError("Wipe target must be an absolute /dev device path.")
-    if not path.exists():
-        raise ValueError(f"Device {device} not found.")
+    # Resolve links such as /dev/disk/by-id/... so every check sees the real disk.
+    try:
+        path = Path(device).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError(f"Device {device} not found.") from None
     if not path.is_block_device():
         raise ValueError(f"Target {device} is not a block device.")
 
-    mounts = run_command(["findmnt", "-rn", "-o", "SOURCE"])
-    if mounts:
-        mounted_sources = set(mounts.splitlines())
-        if str(path) in mounted_sources:
-            raise ValueError(f"Target {device} is mounted and cannot be erased safely.")
-        for source in mounted_sources:
-            if source.startswith(f"{path}"):
-                raise ValueError(f"A partition or mount on {device} is currently mounted.")
+    raw = run_command(["lsblk", "-J", "-o", "NAME,TYPE,MOUNTPOINT", str(path)])
+    devices = parse_json_object(raw).get("blockdevices") or []
+    if len(devices) != 1:
+        raise ValueError(f"Could not determine whether {path} is in use; refusing to erase it.")
+    disk = devices[0]
+    if disk.get("type") != "disk":
+        raise ValueError(f"Target {path} is not a whole disk (type: {disk.get('type')}).")
+    for node in walk_devices(disk):
+        if node.get("mountpoint"):
+            raise ValueError(
+                f"{node.get('name')} on {path} is mounted at {node['mountpoint']}."
+            )
+        if node is not disk and node.get("type") != "part":
+            raise ValueError(
+                f"{path} is in use by {node.get('name')} (type: {node.get('type')})."
+            )
+
+    # An exclusive open fails if the kernel has any claim on the disk or its
+    # partitions, which also covers users lsblk cannot show, such as ZFS.
+    try:
+        os.close(os.open(path, os.O_RDONLY | os.O_EXCL))
+    except PermissionError:
+        raise ValueError(f"Checking {path} requires root (sudo).") from None
+    except OSError as exc:
+        if exc.errno == errno.EBUSY:
+            raise ValueError(f"{path} is in use by the system.") from None
+        raise ValueError(f"Could not open {path}: {exc.strerror}.") from None
 
     return path
+
+
+def wipe_command(path):
+    """Return the erase command for a disk and a description of its method."""
+    if path.name.startswith("nvme"):
+        return (
+            ["nvme", "format", str(path), "--ses=1", "--force"],
+            "NVMe Format (User Data Erase)",
+        )
+    return (
+        ["shred", "-v", "-n", "1", "-z", str(path)],
+        "Shred (one-pass random and zero fill)",
+    )
 
 
 def wipe_disk_interactive(
@@ -821,7 +884,7 @@ def wipe_disk_interactive(
     confirmation_token=None,
 ):
     """Safely confirm and erase one selected disk."""
-    if confirmation_token != "ERASE_DATA_PERMANENTLY":
+    if confirmation_token != WIPE_TOKEN:
         print("[-] Destructive wipe refused: explicit CLI confirmation token is missing.")
         return "Refused (missing confirmation token)"
 
@@ -831,64 +894,50 @@ def wipe_disk_interactive(
         print(f"[-] {exc}")
         return f"Failed ({exc})"
 
-    print(f"\n[!] WARNING: All data on {device} will be permanently erased.")
-    target_info = run_command(
-        ["lsblk", "-d", "-o", "NAME,MODEL,SIZE,SERIAL", str(path)]
-    )
-    print(f"Target:\n{target_info}")
-    confirmation = confirmation_input(
-        f"Type exact string 'WIPE {device}' to proceed: "
-    )
-    if confirmation != f"WIPE {device}":
+    command, method = wipe_command(path)
+    if shutil.which(command[0]) is None:
+        print(f"[-] {command[0]} is not installed.")
+        return f"Erase failed ({command[0]} missing)"
+
+    print(f"\n[!] WARNING: All data on {path} will be permanently erased.")
+    print("Target:")
+    print(run_command(["lsblk", "-d", "-o", "NAME,MODEL,SIZE,SERIAL", str(path)]))
+    identity = " ".join(run_command(["lsblk", "-dn", "-o", "MODEL,SERIAL", str(path)]).split())
+    try:
+        confirmation = confirmation_input(f"Type exact string 'WIPE {path}' to proceed: ")
+    except (EOFError, KeyboardInterrupt):
+        confirmation = None
+    if confirmation != f"WIPE {path}":
         print("[-] Aborted.")
         return "Aborted by operator"
 
-    if "nvme" in str(path):
-        if shutil.which("nvme") is None:
-            print("[-] nvme-cli is not installed.")
-            return "Erase failed (nvme-cli missing)"
-        print(f"[*] Starting NVMe User Data Erase on {device}...")
-        command = ["nvme", "format", str(path), "--ses=1", "--force"]
-        method = "NVMe Format (User Data Erase)"
-    else:
-        if shutil.which("shred") is None:
-            print("[-] shred is not installed.")
-            return "Erase failed (shred missing)"
-        print(f"[*] Starting SATA/USB wipe (one-pass random and zero fill) on {device}...")
-        command = ["shred", "-v", "-n", "1", "-z", str(path)]
-        method = "Shred (one-pass random and zero fill)"
+    # The disk may have been mounted while the prompt was open.
+    try:
+        validate_wipe_target(str(path))
+    except ValueError as exc:
+        print(f"[-] {exc}")
+        return f"Failed ({exc})"
 
+    print(f"[*] Erasing {path} via {method}...")
     try:
         result = subprocess.run(command, check=False)
     except OSError as exc:
         print(f"[-] Erase failed: {exc}")
         return f"Erase failed ({exc})"
+    except KeyboardInterrupt:
+        print("[-] Interrupted.")
+        return f"Erase failed (interrupted; {path} may be partially erased)"
 
-    if result.returncode == 0:
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        return f"Successfully erased on {timestamp} via {method}"
+    if result.returncode != 0:
+        return f"Erase failed (exit code {result.returncode})"
 
-    return f"Erase failed (exit code {result.returncode})"
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    target = f"{path} ({identity})" if identity else str(path)
+    return f"Successfully erased {target} on {timestamp} via {method}"
 
 
 def build_wipe_plan(device):
-    """Describe a wipe command without executing any process."""
-    operating_system = platform.system()
-    if operating_system == "Windows":
-        return {
-            "supported": False,
-            "method": "Not implemented",
-            "command": [],
-            "reason": "Use a dedicated vendor or Windows recovery-environment tool.",
-        }
-    if operating_system == "Darwin":
-        return {
-            "supported": False,
-            "method": "Not implemented",
-            "command": [],
-            "reason": "Use an Apple-supported secure erase procedure.",
-        }
-
+    """Describe a wipe command without erasing anything."""
     try:
         path = validate_wipe_target(device)
     except ValueError as exc:
@@ -899,12 +948,7 @@ def build_wipe_plan(device):
             "reason": str(exc),
         }
 
-    if "nvme" in str(path):
-        command = ["nvme", "format", str(path), "--ses=1", "--force"]
-        method = "NVMe format (User Data Erase)"
-    else:
-        command = ["shred", "-v", "-n", "1", "-z", str(path)]
-        method = "One-pass random and zero overwrite"
+    command, method = wipe_command(path)
     return {
         "supported": True,
         "method": method,
@@ -946,6 +990,16 @@ def build_parser():
         help="Validate and display a wipe plan without executing it",
     )
     parser.add_argument(
+        "--operator",
+        metavar="NAME",
+        help="Person or company to show as 'Performed by' in the report",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
         "--out",
         default=DEFAULT_OUTPUT,
         help=f"Output filename for the HTML report (default: {DEFAULT_OUTPUT})",
@@ -953,29 +1007,36 @@ def build_parser():
     return parser
 
 
+def output_error(output_file):
+    """Return why a report cannot be written to output_file, if that is known."""
+    path = Path(output_file)
+    if path.is_dir():
+        return f"{path} is a directory."
+    if not path.parent.is_dir():
+        return f"Directory {path.parent} does not exist."
+    if not os.access(path if path.exists() else path.parent, os.W_OK):
+        return f"{path} is not writable."
+    return None
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    wipe_log = "Hardware inspection only (no wipe performed)"
 
-    if args.wipe_dry_run:
-        plan = dry_run_wipe(args.wipe_dry_run)
-        wipe_log = (
-            "DRY-RUN only: destructive wipe command was not executed"
-            if plan["supported"]
-            else f"DRY-RUN only: {plan['reason']}"
+    if args.wipe and args.wipe_dry_run:
+        print("[-] --wipe and --wipe-dry-run cannot be used together.", file=sys.stderr)
+        return 2
+    if args.wipe and args.confirm_wipe != WIPE_TOKEN:
+        print(
+            f"[-] Destructive wipe refused: pass --confirm-wipe {WIPE_TOKEN} "
+            "only after independently verifying the target.",
+            file=sys.stderr,
         )
-
-    if args.wipe:
-        if args.wipe_dry_run:
-            print("[-] --wipe and --wipe-dry-run cannot be used together.", file=sys.stderr)
-            return 2
-        if args.confirm_wipe != "ERASE_DATA_PERMANENTLY":
-            print(
-                "[-] Destructive wipe refused: pass --confirm-wipe ERASE_DATA_PERMANENTLY "
-                "only after independently verifying the target.",
-                file=sys.stderr,
-            )
-            return 2
+        return 2
+    # Check this first: a wipe must not finish without a place for its report.
+    error = output_error(args.out)
+    if error:
+        print(f"[-] Cannot write report: {error}", file=sys.stderr)
+        return 2
 
     if args.wipe:
         try:
@@ -983,6 +1044,19 @@ def main(argv=None):
         except PermissionError as exc:
             print(f"[-] {exc}", file=sys.stderr)
             return 1
+    elif platform.system() == "Linux" and os.geteuid() != 0:
+        print("[!] Not running as root: serial number, memory, and SMART data may be missing.")
+
+    wipe_log = "Hardware inspection only (no wipe performed)"
+    succeeded = True
+    if args.wipe_dry_run:
+        plan = dry_run_wipe(args.wipe_dry_run)
+        succeeded = plan["supported"]
+        wipe_log = (
+            "DRY-RUN only: destructive wipe command was not executed"
+            if succeeded
+            else f"DRY-RUN only: {plan['reason']}"
+        )
 
     print("[*] Collecting hardware diagnostics...")
     system_info = get_system_info()
@@ -994,6 +1068,8 @@ def main(argv=None):
             args.wipe,
             confirmation_token=args.confirm_wipe,
         )
+        succeeded = wipe_log.startswith("Successfully erased")
+        print(f"[*] Wipe result: {wipe_log}")
 
     generate_html_report(
         system_info,
@@ -1001,8 +1077,9 @@ def main(argv=None):
         disks,
         wipe_log,
         args.out,
+        args.operator,
     )
-    return 0
+    return 0 if succeeded else 1
 
 
 if __name__ == "__main__":

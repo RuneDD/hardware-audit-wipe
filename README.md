@@ -1,140 +1,151 @@
 # hardware-audit-wipe
 
-`hardware-audit-wipe` is a local Windows, Linux, and macOS CLI for refurbished-device intake. It
-collects system, battery, and storage information, retrieves SMART health where
-available, and generates a printable HTML audit report.
+[![Tests](https://github.com/RuneDD/hardware-audit-wipe/actions/workflows/tests.yml/badge.svg)](https://github.com/RuneDD/hardware-audit-wipe/actions/workflows/tests.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-Reports include sale-readiness status, RAM type and speed, battery type and
-health/cycle data, storage type, and both decimal (theoretical) and binary
-(practical) disk capacities. Physical storage is also summarized by model and
-type so all SSD/HDD capacity is visible as a total, rather than only per device.
+A command-line tool for checking used computers before resale. It reads system,
+memory, battery, and disk information, checks disk health, and writes a printable
+HTML report. On Linux it can also erase a disk, behind strict safety checks.
 
-An optional wipe mode provides a deliberately strict confirmation flow for
-NVMe User Data Erase or a SATA/USB one-pass random and zero overwrite.
+It is a single Python file with no Python dependencies. It runs entirely on the
+device being checked and sends nothing over the network.
+
+![Sample report with fictional data](docs/sample-report.png)
+
+## Quick start
+
+You need Python 3.9 or newer.
+
+```bash
+git clone https://github.com/RuneDD/hardware-audit-wipe.git
+cd hardware-audit-wipe
+```
+
+macOS:
+
+```bash
+python3 hardware-audit.py --out report.html
+```
+
+Windows:
+
+```powershell
+python hardware-audit.py --out report.html
+```
+
+Linux, where serial numbers, memory details, and SMART data require root:
+
+```bash
+sudo python3 hardware-audit.py --out report.html
+```
+
+Open the report in a browser to print it or save it as PDF.
+
+> Reports contain serial numbers. Check them before you share or publish them.
 
 ## Platform support
 
-| Platform | Hardware audit/report | Destructive wipe |
-| --- | --- | --- |
-| Linux | Supported | Supported for selected unmounted block devices |
-| macOS | Supported | Not currently implemented |
-| Windows | Supported | Not currently implemented |
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| System and memory | Yes | Yes | Yes |
+| Battery charge/status | No | No | Yes |
+| Battery health and cycles | Yes | Yes | No |
+| Disk health | SMART, via `smartctl` | SMART status, via `diskutil` | Windows health status |
+| Disk erase | Yes | No | No |
 
-The wipe implementation is therefore Linux-only at present. macOS and Windows
-reports can be generated normally, but `--wipe` exits safely without erasing a
-disk. This is intentional: wiping behavior depends heavily on the storage
-controller, operating system, boot environment, mounted volumes, and recovery
-mechanisms.
+What is reported depends on what the hardware and firmware expose. Missing
+values are shown as "Not reported", "Unknown", or "N/A".
 
-## Safety
+### Linux packages
 
-- Wiping is destructive and cannot be undone.
-- Wipe mode requires root and accepts an absolute `/dev` block-device path only.
-- The target must not be mounted.
-- The operator must type the exact `WIPE /dev/...` confirmation.
-- The script does not claim that one-pass overwriting is suitable for every
-  storage technology or compliance requirement.
-- NVMe and SATA Secure Erase support is controller-dependent. Verify the
-  resulting device state and SMART/SMART-like data independently.
-- Linux wipe operations require both `--confirm-wipe ERASE_DATA_PERMANENTLY`
-  and an exact interactive `WIPE /dev/...` response.
-- macOS and Windows wipe operations are not implemented.
-- Use `--wipe-dry-run` to inspect a planned wipe without executing any
-  destructive command.
-
-Example Linux dry-run:
+On Ubuntu or Debian, including a live session:
 
 ```bash
-python3 hardware-audit.py --wipe-dry-run /dev/nvme0n1 --out audit.html
+sudo apt install python3 util-linux dmidecode smartmontools nvme-cli coreutils
 ```
 
-## macOS
+`smartmontools` is needed for disk health, `dmidecode` for serial and memory
+details, `nvme-cli` to erase NVMe disks, and `coreutils` (`shred`) to erase other
+disks. The USB stick of common live distributions is left out of the report.
 
-The audit can run without root permissions:
+## Options
+
+| Option | Purpose |
+| --- | --- |
+| `--out FILE` | Report file (default: `audit_report.html`); an existing file is overwritten |
+| `--operator NAME` | Person or company to show as "Performed by" |
+| `--wipe-dry-run DEVICE` | Check a disk and show the erase command without running it |
+| `--wipe DEVICE` | Erase a whole disk (Linux only) |
+| `--confirm-wipe TOKEN` | Required with `--wipe` |
+| `--version` | Show the version |
+
+The exit status is `0` on success, `1` if a wipe or dry run was refused, aborted,
+or failed, and `2` for invalid options or an unwritable report file.
+
+## Erasing a disk
+
+> **Erasing is permanent.** Check the device name, model, and serial number
+> yourself before you confirm.
+
+Start the computer from a live USB stick, so that its internal disk is not in
+use. Do a dry run first:
 
 ```bash
-python3 hardware-audit.py --out laptop_report.html
+sudo python3 hardware-audit.py --wipe-dry-run /dev/nvme0n1 --out report.html
 ```
 
-On macOS, the script uses `system_profiler`, `ioreg`, and `diskutil` to collect
-hardware, battery, and storage information. Interactive wiping is intentionally
-not implemented because macOS disk and Secure Erase behavior depends on the
-device, storage controller, and operating system recovery environment.
-
-Future macOS wipe support would require an OS-specific implementation and a
-carefully separated recovery workflow. Modern internal SSDs and APFS containers
-may need to be handled through Apple-supported recovery tools, such as macOS
-Recovery or Apple Configurator, rather than by overwriting them while macOS is
-running. Mounted system containers must be excluded and the final sanitization
-method verified for the exact model.
-
-## Windows
-
-Run the audit from a regular terminal:
-
-```powershell
-python hardware-audit.py --out laptop_report.html
-```
-
-On Windows, the script uses Windows PowerShell or PowerShell 7 plus CIM for
-system, battery, and physical-disk information. No Python packages are required.
-
-Interactive wiping is intentionally not implemented on Windows. Use a dedicated
-vendor or Windows recovery-environment data sanitization tool and verify the
-selected target independently before and after the operation.
-
-Future Windows wipe support could use OS-specific methods such as `diskpart
-clean` or vendor/NVMe/secure-erase tools. It would require a second
-physical-drive identification pass, mounted-volume and boot-device protection,
-and preferably execution from a Windows recovery environment. It must not use
-the audit script while the target is the currently booted system disk.
-
-## Linux requirements
-
-Recommended Linux packages:
-
-- `python3`
-- `util-linux` (`lsblk`, `findmnt`)
-- `smartmontools` (`smartctl`)
-- `dmidecode`
-- `nvme-cli` for NVMe format
-- `shred` from GNU coreutils for SATA/USB fallback
-- `free` and `lscpu` from procps/util-linux
-
-No Python packages are required.
-
-Example Ubuntu Live package setup:
-
-```bash
-sudo apt update
-sudo apt install python3 util-linux dmidecode smartmontools nvme-cli coreutils procps
-```
-
-## Usage
-
-Audit only and generate an HTML report:
-
-```bash
-sudo python3 hardware-audit.py --out laptop_report.html
-```
-
-Audit and interactively erase a device:
+Then erase the disk:
 
 ```bash
 sudo python3 hardware-audit.py \
   --wipe /dev/nvme0n1 \
   --confirm-wipe ERASE_DATA_PERMANENTLY \
-  --out certificate_SN1234.html
+  --out report.html
 ```
 
-Open the generated HTML in a browser and print or save it as PDF.
+The tool then asks you to type `WIPE /dev/nvme0n1`. Save the report somewhere
+other than the live session, which is lost when you shut down.
 
-Do not specify a mounted device, a partition such as `/dev/sda1`, or the live
-USB/media device itself.
+It refuses to continue if:
 
-## Running Tests
+- it is not running as root, or the confirmation token or typed text is wrong;
+- the target is a partition or anything else that is not a whole disk;
+- any part of the disk is mounted, used as swap, or used by LVM, LUKS, or RAID;
+- the kernel reports that the disk is in use for any other reason;
+- it cannot determine whether the disk is in use.
 
-```bash
-python3 -m unittest discover -s tests -v
-python3 -m py_compile hardware-audit.py
-```
+The disk is checked again after you confirm.
+
+### Method and limits
+
+| Disk | Method |
+| --- | --- |
+| NVMe | `nvme format --ses=1` (User Data Erase) |
+| Other disks | `shred -n 1 -z` (one random pass, then zeros) |
+
+- The report records that the erase command finished without an error. The tool
+  does **not** verify the result by reading the disk back.
+- Overwriting cannot reach remapped sectors or spare SSD blocks. For SATA SSDs,
+  prefer the manufacturer's secure erase tool.
+- On some NVMe disks, formatting one namespace erases all of them.
+- The tool makes no claim of compliance with NIST SP 800-88 or any other
+  standard. Check your own legal and contractual requirements.
+
+For macOS and Windows, use the tools provided by Apple, Microsoft, or the disk
+manufacturer.
+
+## "Sale readiness"
+
+The overall status is a hint, not a guarantee. It is based on disk health and the
+result of a wipe, if any. It does not judge the battery's condition or check
+whether a disk still contains data.
+
+## Contributing
+
+Bug reports and hardware compatibility reports are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for security
+problems. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[Apache License 2.0](LICENSE). The software is provided without warranty.

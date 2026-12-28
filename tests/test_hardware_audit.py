@@ -1,8 +1,12 @@
+import errno
 import importlib.util
+import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "hardware-audit.py"
@@ -54,6 +58,8 @@ class FormatBytesTest(unittest.TestCase):
         }]
         totals = hardware_audit.build_storage_totals(disks)
         self.assertEqual(totals[0]["marketed"], "512 GB")
+        totals = hardware_audit.build_storage_totals(disks * 2)
+        self.assertEqual(totals[0]["marketed"], "1024 GB")
 
 
 class WipeConfirmationTest(unittest.TestCase):
@@ -65,7 +71,8 @@ class WipeConfirmationTest(unittest.TestCase):
 
     def test_wrong_confirmation_aborts(self):
         with patch.object(hardware_audit, "validate_wipe_target", return_value=Path("/dev/test")):
-            with patch.object(hardware_audit, "run_command", return_value="target"):
+            with patch.object(hardware_audit, "run_command", return_value="target"), \
+                    patch.object(hardware_audit.shutil, "which", return_value="/bin/tool"):
                 result = hardware_audit.wipe_disk_interactive(
                     "/dev/test",
                     confirmation_input=lambda prompt: "NO",
@@ -114,8 +121,8 @@ class ReportTest(unittest.TestCase):
             "manufacturer": "Test & Co",
             "model": "<Test Model>",
             "serial": "ABC123",
-            "cpu": "Model name: Test CPU",
-            "ram_gb": "Mem: 16384",
+            "cpu": "Test CPU",
+            "ram_gb": "16.0 GiB",
         }
         battery = {"status": "No battery detected"}
         disks = [{
@@ -203,6 +210,223 @@ class WindowsTest(unittest.TestCase):
         with patch.object(hardware_audit.platform, "system", return_value="Windows"):
             with self.assertRaisesRegex(ValueError, "not implemented on Windows"):
                 hardware_audit.validate_wipe_target("\\\\.\\PHYSICALDRIVE0")
+
+
+def lsblk(kind="disk", mountpoint=None, children=()):
+    return json.dumps({"blockdevices": [{
+        "name": "sda", "type": kind, "mountpoint": mountpoint,
+        "children": list(children),
+    }]})
+
+
+@unittest.skipUnless(os.name == "posix", "uses /dev paths")
+class WipeTargetTest(unittest.TestCase):
+    """The target check must refuse whenever a disk is, or might be, in use."""
+
+    def validate(self, output, open_error=None):
+        with patch.object(hardware_audit.platform, "system", return_value="Linux"), \
+                patch.object(Path, "resolve", lambda self, strict=False: Path("/dev/sda")), \
+                patch.object(Path, "is_block_device", return_value=True), \
+                patch.object(hardware_audit, "run_command", return_value=output), \
+                patch.object(hardware_audit.os, "open", side_effect=open_error, return_value=9), \
+                patch.object(hardware_audit.os, "close"):
+            return hardware_audit.validate_wipe_target("/dev/sda")
+
+    def test_accepts_unused_disk(self):
+        part = {"name": "sda1", "type": "part", "mountpoint": None}
+        self.assertEqual(self.validate(lsblk(children=[part])), Path("/dev/sda"))
+
+    def test_refuses_mounted_partition_and_swap(self):
+        for mountpoint in ("/", "[SWAP]"):
+            part = {"name": "sda1", "type": "part", "mountpoint": mountpoint}
+            with self.assertRaisesRegex(ValueError, "mounted"):
+                self.validate(lsblk(children=[part]))
+
+    def test_refuses_lvm_or_luks_on_partition(self):
+        mapper = {"name": "root", "type": "crypt", "mountpoint": None}
+        part = {"name": "sda1", "type": "part", "mountpoint": None, "children": [mapper]}
+        with self.assertRaisesRegex(ValueError, "in use"):
+            self.validate(lsblk(children=[part]))
+
+    def test_refuses_partition(self):
+        with self.assertRaisesRegex(ValueError, "whole disk"):
+            self.validate(lsblk(kind="part"))
+
+    def test_refuses_when_lsblk_fails(self):
+        for output in ("", "garbage", "{}", '{"blockdevices": []}'):
+            with self.assertRaisesRegex(ValueError, "refusing"):
+                self.validate(output)
+
+    def test_refuses_when_kernel_reports_disk_busy(self):
+        with self.assertRaisesRegex(ValueError, "in use"):
+            self.validate(lsblk(), OSError(errno.EBUSY, "busy"))
+
+    def test_refuses_when_disk_cannot_be_opened(self):
+        with self.assertRaisesRegex(ValueError, "root"):
+            self.validate(lsblk(), PermissionError(errno.EACCES, "denied"))
+
+
+@unittest.skipUnless(os.name == "posix", "uses /dev paths")
+class WipeExecutionTest(unittest.TestCase):
+    def wipe(self, path="/dev/sda", answer=None, targets=None, **run):
+        targets = targets or [Path(path), Path(path)]
+        answer = answer or (lambda prompt: f"WIPE {path}")
+        with patch.object(hardware_audit, "validate_wipe_target", side_effect=targets), \
+                patch.object(hardware_audit, "run_command", return_value="Disk SER1"), \
+                patch.object(hardware_audit.shutil, "which", return_value="/bin/tool"), \
+                patch.object(hardware_audit.subprocess, "run", **run) as run_mock:
+            result = hardware_audit.wipe_disk_interactive(
+                path, confirmation_input=answer,
+                confirmation_token="ERASE_DATA_PERMANENTLY",
+            )
+        return result, run_mock
+
+    def test_success_names_the_erased_disk(self):
+        result, run_mock = self.wipe(return_value=Mock(returncode=0))
+        self.assertTrue(result.startswith("Successfully erased /dev/sda (Disk SER1)"))
+        self.assertEqual(run_mock.call_args[0][0][-1], "/dev/sda")
+
+    def test_nvme_uses_format(self):
+        _, run_mock = self.wipe("/dev/nvme0n1", return_value=Mock(returncode=0))
+        self.assertEqual(run_mock.call_args[0][0][:2], ["nvme", "format"])
+
+    def test_nonzero_exit_and_interrupt_are_failures(self):
+        self.assertIn("failed", self.wipe(return_value=Mock(returncode=1))[0])
+        self.assertIn("partially", self.wipe(side_effect=KeyboardInterrupt)[0])
+
+    def test_target_is_checked_again_after_confirmation(self):
+        result, run_mock = self.wipe(targets=[Path("/dev/sda"), ValueError("now mounted")])
+        self.assertIn("now mounted", result)
+        run_mock.assert_not_called()
+
+    def test_closed_input_aborts(self):
+        def closed(prompt):
+            raise EOFError
+        result, run_mock = self.wipe(answer=closed)
+        self.assertEqual(result, "Aborted by operator")
+        run_mock.assert_not_called()
+
+
+class MainTest(unittest.TestCase):
+    def run_main(self, wipe_log):
+        with patch.object(hardware_audit, "require_root"), \
+                patch.object(hardware_audit, "get_system_info", return_value={}), \
+                patch.object(hardware_audit, "get_battery_info", return_value={}), \
+                patch.object(hardware_audit, "get_storage_info", return_value=[]), \
+                patch.object(hardware_audit, "generate_html_report"), \
+                patch.object(hardware_audit, "wipe_disk_interactive", return_value=wipe_log):
+            return hardware_audit.main(
+                ["--wipe", "/dev/sda", "--confirm-wipe", "ERASE_DATA_PERMANENTLY"]
+            )
+
+    def test_exit_status_reflects_wipe_result(self):
+        self.assertEqual(self.run_main("Successfully erased /dev/sda"), 0)
+        self.assertEqual(self.run_main("Erase failed (exit code 1)"), 1)
+        self.assertEqual(self.run_main("Aborted by operator"), 1)
+
+    def test_unwritable_output_stops_before_wiping(self):
+        with patch.object(hardware_audit, "require_root"), \
+                patch.object(hardware_audit, "wipe_disk_interactive") as wipe:
+            result = hardware_audit.main([
+                "--wipe", "/dev/sda", "--confirm-wipe", "ERASE_DATA_PERMANENTLY",
+                "--out", "/no/such/directory/report.html",
+            ])
+        self.assertEqual(result, 2)
+        wipe.assert_not_called()
+
+
+class SaleSummaryTest(unittest.TestCase):
+    def overall(self, *statuses):
+        disks = [{"model": "D", "type": "SSD", "smart": status} for status in statuses]
+        return hardware_audit.build_sale_summary({}, {}, disks, "none")["overall"]
+
+    def test_only_verified_healthy_storage_is_ready(self):
+        self.assertEqual(self.overall("PASSED"), "Ready for resale review")
+        self.assertEqual(self.overall("Healthy"), "Ready for resale review")
+        self.assertEqual(self.overall("PASSED", "Unknown"), "Needs verification")
+        self.assertEqual(self.overall("Not reported"), "Needs verification")
+        for status in ("FAILED!", "Failing", "Unhealthy", "Warning"):
+            self.assertEqual(self.overall("PASSED", status), "Attention required")
+
+
+class LinuxTest(unittest.TestCase):
+    def storage(self, devices, smart="SMART overall-health self-assessment test result: PASSED"):
+        def run(command, **kwargs):
+            return json.dumps({"blockdevices": devices}) if command[0] == "lsblk" else smart
+        with patch.object(hardware_audit.platform, "system", return_value="Linux"), \
+                patch.object(hardware_audit, "run_command", side_effect=run):
+            return hardware_audit.get_storage_info()
+
+    def test_detects_rotational_disks_in_old_and_new_lsblk_output(self):
+        for rota, expected in ((True, "HDD"), ("1", "HDD"), (False, "SSD"), ("0", "SSD")):
+            disks = self.storage([
+                {"name": "sda", "type": "disk", "size": 1000, "rota": rota, "tran": "sata"},
+            ])
+            self.assertEqual(disks[0]["type"], expected)
+            self.assertEqual(disks[0]["smart"], "PASSED")
+
+    def test_skips_live_medium_and_virtual_disks(self):
+        disks = self.storage([
+            {"name": "sdb", "type": "disk", "size": 1000,
+             "children": [{"name": "sdb1", "type": "part", "mountpoint": "/cdrom"}]},
+            {"name": "zram0", "type": "disk", "size": 1000},
+            {"name": "sdc", "type": "disk", "size": 0},
+            {"name": "sda", "type": "disk", "size": 1000},
+        ])
+        self.assertEqual([disk["path"] for disk in disks], ["/dev/sda"])
+
+    def test_sums_memory_modules(self):
+        info = hardware_audit.parse_dmidecode_memory(
+            "Memory Device\n\tSize: 8 GB\n\tType: DDR4\n\tSpeed: 3200 MT/s\n"
+            "Memory Device\n\tSize: 8192 MB\n\tType: DDR4\n\tSpeed: 3200 MT/s\n"
+            "Memory Device\n\tSize: No Module Installed\n\tType: Unknown\n\tSpeed: Unknown\n"
+        )
+        self.assertEqual(
+            (info["bytes"], info["count"], info["type"], info["speed"]),
+            (16 * 1024 ** 3, 2, "DDR4", "3200 MT/s"),
+        )
+
+    def test_battery_reports_chemistry_and_correct_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            battery = Path(directory) / "BAT0"
+            battery.mkdir()
+            for name, value in (("charge_full_design", "4000000"), ("charge_full", "3000000"),
+                                ("cycle_count", "12"), ("technology", "Li-ion")):
+                (battery / name).write_text(value, encoding="utf-8")
+            with patch.object(hardware_audit.platform, "system", return_value="Linux"), \
+                    patch.object(hardware_audit, "POWER_SUPPLY_PATH", Path(directory)):
+                info = hardware_audit.get_battery_info()
+        self.assertEqual(info["health"], "75.0%")
+        self.assertEqual(info["type"], "Li-ion")
+        self.assertEqual(info["design_capacity"], "4000 mAh")
+
+
+class CommandTest(unittest.TestCase):
+    def test_failed_command_does_not_leak_error_text(self):
+        script = "import sys; print('partial'); sys.exit(4)"
+        self.assertEqual(hardware_audit.run_command([sys.executable, "-c", script]), "")
+        self.assertEqual(
+            hardware_audit.run_command([sys.executable, "-c", script], allow_failure=True),
+            "partial",
+        )
+
+
+class OperatorTest(unittest.TestCase):
+    def report(self, **kwargs):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.html"
+            hardware_audit.generate_html_report(
+                {}, {"status": "None"}, [], output_file=output, **kwargs
+            )
+            return output.read_text(encoding="utf-8")
+
+    def test_operator_is_optional_and_escaped(self):
+        self.assertNotIn("Performed by", self.report())
+        self.assertIn("Example &amp; Co", self.report(operator="Example & Co"))
+
+    def test_erasure_report_states_its_limits(self):
+        self.assertIn("not independently verified", self.report(wipe_log="Successfully erased /dev/sda"))
+        self.assertNotIn("not independently verified", self.report())
 
 
 if __name__ == "__main__":
