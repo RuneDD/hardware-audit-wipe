@@ -31,6 +31,8 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Audit this machine
         run: python hardware-audit.py --out report.html
+      - name: Check the values found on this machine
+        run: python tests/check_this_machine.py
       - name: Refuse the disk this machine runs from
         if: runner.os == 'Linux'
         run: |
@@ -42,3 +44,11 @@ jobs:
           fi
           cat dry-run.log
           grep -q "is mounted at" dry-run.log
+      - name: Erase a virtual disk
+        if: runner.os == 'Linux'
+        run: |
+          if ! modinfo scsi_debug > /dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          fi
+          sudo tests/wipe_virtual_disk.sh "$(which python)"

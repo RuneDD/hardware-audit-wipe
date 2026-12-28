@@ -14,7 +14,11 @@ Run the tests with:
 python3 -m unittest discover -s tests -v
 ```
 
-The tests replace all system commands with fakes and never touch a real disk.
+The unit tests replace all system commands with fakes and never touch a real disk.
+
+CI also checks the values found on its Linux, macOS, and Windows machines
+(`tests/check_this_machine.py`), and erases a disk that exists only in memory and
+checks that every byte is gone (`tests/wipe_virtual_disk.sh`, Linux only).
 
 ## Changes to disk erasing
 

@@ -127,6 +127,8 @@ The disk is checked again after you confirm.
   does **not** verify the result by reading the disk back.
 - Overwriting cannot reach remapped sectors or spare SSD blocks. For SATA SSDs,
   prefer the manufacturer's secure erase tool.
+- The `shred` method is tested automatically on a virtual disk. The NVMe method
+  has only been tested with simulated commands, not on a real or virtual disk.
 - On some NVMe disks, formatting one namespace erases all of them.
 - The tool makes no claim of compliance with NIST SP 800-88 or any other
   standard. Check your own legal and contractual requirements.
