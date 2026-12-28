@@ -7,4 +7,4 @@ not in a public issue.
 Any way to make the tool erase a disk that it should have refused, or report an
 erase as successful when it was not, counts as a security problem.
 
-Only the latest release receives fixes.
+Reports are handled on a best-effort basis. There is no guaranteed response or fix.

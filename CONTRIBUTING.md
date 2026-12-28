@@ -23,6 +23,11 @@ The tests replace all system commands with fakes and never touch a real disk.
 - Never test on a disk whose contents matter. Use `--wipe-dry-run`, or a virtual
   machine with a disposable disk.
 
+## License of contributions
+
+Contributions are accepted under the [Apache License 2.0](LICENSE), as described
+in its section 5. Only submit work that you have the right to contribute.
+
 ## Reporting a problem
 
 Include your operating system, Python version, the command you ran, and its

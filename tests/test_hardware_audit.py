@@ -28,7 +28,7 @@ class FormatBytesTest(unittest.TestCase):
         )
         self.assertEqual(
             title,
-            "Hardware Audit &amp; Data Erasure Certificate",
+            "Hardware Audit &amp; Data Erasure Report",
         )
 
     def test_formats_bytes(self):
@@ -423,6 +423,12 @@ class OperatorTest(unittest.TestCase):
     def test_operator_is_optional_and_escaped(self):
         self.assertNotIn("Performed by", self.report())
         self.assertIn("Example &amp; Co", self.report(operator="Example & Co"))
+
+    def test_every_report_carries_a_disclaimer(self):
+        for wipe_log in ("none", "Successfully erased /dev/sda"):
+            report = self.report(wipe_log=wipe_log)
+            self.assertIn("without warranty", report)
+            self.assertIn("not a certificate", report)
 
     def test_erasure_report_states_its_limits(self):
         self.assertIn("not independently verified", self.report(wipe_log="Successfully erased /dev/sda"))

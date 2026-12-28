@@ -146,6 +146,22 @@ Bug reports and hardware compatibility reports are welcome. See
 [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for security
 problems. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
+## Disclaimer
+
+IntOps BV makes this software available free of charge, for anyone to use or not
+as they see fit. It is provided **as is, without warranty of any kind and without
+any obligation to provide support, maintenance, or updates**.
+
+You are solely responsible for deciding whether it suits your purpose, for having
+backups, for being authorized to inspect or erase a device, and for verifying the
+results. Reports are automated output. They are not certificates and not legal,
+security, or compliance advice.
+
+To the maximum extent permitted by applicable law, IntOps BV and the contributors
+are not liable for any damage arising from the use of, or inability to use, this
+software, including loss of data. Sections 7 and 8 of the [license](LICENSE) set
+out the full terms; this summary does not replace or change them.
+
 ## License
 
-[Apache License 2.0](LICENSE). The software is provided without warranty.
+Copyright 2026 IntOps BV. Licensed under the [Apache License 2.0](LICENSE).

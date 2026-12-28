@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 IntOps BV
+# SPDX-License-Identifier: Apache-2.0
 """Collect local hardware diagnostics and optionally erase a selected disk."""
 
 import argparse
@@ -603,9 +605,9 @@ def classify_health(status):
 
 
 def report_title(wipe_log):
-    """Use certificate wording only after a successful data-erasure operation."""
+    """Mention data erasure only after a successful erase operation."""
     return (
-        "Hardware Audit &amp; Data Erasure Certificate"
+        "Hardware Audit &amp; Data Erasure Report"
         if "successfully erased" in wipe_log.lower()
         else "Hardware Audit Report"
     )
@@ -795,7 +797,7 @@ def generate_html_report(
   <h2>5. Data Erasure Log</h2>
   <p><span class="badge">{escape(wipe_log)}</span></p>
   {erasure_note}
-  <div class="footer">Generated locally on the audited device by hardware-audit-wipe {__version__}.</div>
+  <div class="footer">Generated locally on the audited device by hardware-audit-wipe {__version__}. Automated output, provided as is and without warranty. This is not a certificate of data erasure or of the condition of the device.</div>
 </body>
 </html>
 """
@@ -900,6 +902,8 @@ def wipe_disk_interactive(
         return f"Erase failed ({command[0]} missing)"
 
     print(f"\n[!] WARNING: All data on {path} will be permanently erased.")
+    print("    This software comes without warranty. You are responsible for choosing")
+    print("    the right disk, having a backup, and being authorized to erase it.")
     print("Target:")
     print(run_command(["lsblk", "-d", "-o", "NAME,MODEL,SIZE,SERIAL", str(path)]))
     identity = " ".join(run_command(["lsblk", "-dn", "-o", "MODEL,SERIAL", str(path)]).split())
